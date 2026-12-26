@@ -10,7 +10,7 @@ from cryptography.fernet import Fernet
 from bale_bot.config import Config, ConfigError, parse_user_ids, validate_fernet_key
 from bale_bot.quota import QuotaError, QuotaService, tehran_day_start
 from bale_bot.snapshot import SnapshotError, decrypt_snapshot, encrypt_database_file, verify_sqlite_bytes
-from bale_bot.storage import Database
+from bale_bot.storage import DEFAULT_MAX_DOWNLOAD_BYTES, Database
 from bale_bot.util import (
     esc,
     format_bytes,
@@ -164,6 +164,28 @@ def test_verify_sqlite_rejects_missing_tables(tmp_path: Path) -> None:
         verify_sqlite_bytes(path.read_bytes())
     with pytest.raises(SnapshotError):
         verify_sqlite_bytes(b"not a database")
+
+
+async def test_migration_raises_legacy_download_limit(tmp_path: Path) -> None:
+    path = tmp_path / "state.db"
+    first = Database(path)
+    await first.connect()
+    assert await first.get_int("max_download_bytes") == DEFAULT_MAX_DOWNLOAD_BYTES
+    await first.set_setting("max_download_bytes", 150_000_000)
+    await first.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
+    await first.close()
+
+    second = Database(path)
+    await second.connect()
+    assert await second.get_int("max_download_bytes") == DEFAULT_MAX_DOWNLOAD_BYTES
+    await second.set_setting("max_download_bytes", 123_456_789)
+    await second.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
+    await second.close()
+
+    third = Database(path)
+    await third.connect()
+    assert await third.get_int("max_download_bytes") == 123_456_789
+    await third.close()
 
 
 async def test_storage_migrations_settings_and_choices(db: Database) -> None:

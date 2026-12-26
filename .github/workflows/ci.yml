@@ -28,11 +28,22 @@ jobs:
           python-version: "3.13"
           cache: pip
 
+      - name: Install RTL shaping libraries and fonts
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfribidi0 fonts-dejavu-core
+          ldconfig -p | grep libfribidi
+
       - name: Install dependencies
         shell: bash
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
+
+      - name: Verify Pillow RTL shaping
+        shell: bash
+        run: python -c "from PIL import features; assert features.check('raqm'), 'Pillow Raqm support is required'"
 
       - name: Lint
         shell: bash

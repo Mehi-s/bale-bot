@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import io
+import sys
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
+from bale_bot import grid
 from bale_bot.grid import PAGE_SIZE, _visual, build_channel_grid, build_video_grid, format_views
 
 
@@ -98,3 +100,30 @@ def test_build_channel_grid_full_and_partial_pages() -> None:
         assert image.size == (1016, 780)
     with pytest.raises(ValueError):
         build_channel_grid([], [])
+
+
+def test_display_branches_on_raqm_support(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(grid, "_HAS_RAQM", True)
+    assert grid._display("آموزش ۲۰۲۶", True) == "آموزش ۲۰۲۶"
+    assert grid._layout_kwargs("آموزش ۲۰۲۶", True) == {"direction": "rtl", "language": "fa"}
+    assert grid._layout_kwargs("English title", True) == {}
+    monkeypatch.setattr(grid, "_HAS_RAQM", False)
+    assert grid._display("آموزش ۲۰۲۶", True) == _visual("آموزش ۲۰۲۶", True)
+    assert grid._layout_kwargs("آموزش ۲۰۲۶", True) == {}
+
+
+def test_draw_text_right_aligns_rtl_text() -> None:
+    image = Image.new("RGB", (300, 60), (0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    font, unicode_ok = grid._load_font(True, 20)
+    grid._draw_text(draw, 10, 280, 10, "سلام دنیا", font, (255, 255, 255), unicode_ok)
+    bbox = image.getbbox()
+    assert bbox is not None
+    assert bbox[2] > 200
+    assert bbox[0] > 100
+
+
+def test_linux_runners_have_raqm_shaping() -> None:
+    if sys.platform.startswith("linux"):
+        assert grid._HAS_RAQM
+        assert grid._layout_kwargs("سلام", True) == {"direction": "rtl", "language": "fa"}

@@ -22,7 +22,7 @@ from .services.reader import ReaderService
 from .services.search import SearchService
 from .services.telegram_web import TelegramWebService
 from .services.youtube import YoutubeService
-from .storage import Database
+from .storage import DEFAULT_MAX_DOWNLOAD_BYTES, Database
 from .util import esc, esc_multiline, format_bytes, format_duration, format_tehran, safe_url
 
 log = logging.getLogger("bale_bot.jobs")
@@ -564,7 +564,7 @@ class JobManager:
         if not qualities:
             qualities = list(ALLOWED_QUALITY_FALLBACK)
         max_duration = await self.db.get_int("max_yt_duration", 7200)
-        max_download = await self.db.get_int("max_download_bytes", 150_000_000)
+        max_download = await self.db.get_int("max_download_bytes", DEFAULT_MAX_DOWNLOAD_BYTES)
         info = await self.youtube.video_formats(url, allowed_qualities=qualities, max_duration=max_duration)
         rows: list[list[dict[str, Any] | None]] = []
         for option in info["video_options"]:
@@ -631,7 +631,7 @@ class JobManager:
 
     async def _do_youtube_download(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         estimate = args.get("estimate")
-        max_download = await self.db.get_int("max_download_bytes", 150_000_000)
+        max_download = await self.db.get_int("max_download_bytes", DEFAULT_MAX_DOWNLOAD_BYTES)
         if isinstance(estimate, (int, float)) and estimate > max_download:
             raise ServiceError(
                 f"حجم تقریبی این کیفیت ({format_bytes(estimate)}) از سقف مجاز دانلود "
@@ -864,7 +864,7 @@ class JobManager:
         chat_id = int(job["chat_id"])
         repo = str(args.get("repo") or "")
         tag = str(args.get("tag") or "")
-        max_download = await self.db.get_int("max_download_bytes", 150_000_000)
+        max_download = await self.db.get_int("max_download_bytes", DEFAULT_MAX_DOWNLOAD_BYTES)
         releases = await self.github.list_releases(repo, 10)
         release = next((item for item in releases if item["tag"] == tag), None)
         if release is None:
@@ -905,7 +905,7 @@ class JobManager:
     async def _do_github_zip(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         repo = str(args.get("repo") or "")
         ref = args.get("ref") or None
-        max_download = await self.db.get_int("max_download_bytes", 150_000_000)
+        max_download = await self.db.get_int("max_download_bytes", DEFAULT_MAX_DOWNLOAD_BYTES)
         await self.db.execute("UPDATE jobs SET phase='downloading' WHERE id=?", (job["id"],))
         result = await self.github.download_archive(repo, ref, work_dir, max_download)
         await self._deliver_charged(
@@ -914,7 +914,7 @@ class JobManager:
         )
 
     async def _do_github_asset(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
-        max_download = await self.db.get_int("max_download_bytes", 150_000_000)
+        max_download = await self.db.get_int("max_download_bytes", DEFAULT_MAX_DOWNLOAD_BYTES)
         await self.db.execute("UPDATE jobs SET phase='downloading' WHERE id=?", (job["id"],))
         result = await self.github.download_asset(
             str(args.get("repo") or ""), str(args.get("tag") or ""), str(args.get("name") or ""),
@@ -929,7 +929,7 @@ class JobManager:
         url = str(args.get("url") or "")
         if not url.startswith(("http://", "https://")):
             raise ServiceError("نشانی فایل باید با http یا https شروع شود.")
-        max_download = await self.db.get_int("max_download_bytes", 150_000_000)
+        max_download = await self.db.get_int("max_download_bytes", DEFAULT_MAX_DOWNLOAD_BYTES)
         await self.db.execute("UPDATE jobs SET phase='downloading' WHERE id=?", (job["id"],))
         dest = work_dir / "download.bin"
         result = await self.fetcher.download_to(url, dest, max_bytes=max_download)

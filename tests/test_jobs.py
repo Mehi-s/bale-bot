@@ -522,7 +522,7 @@ async def test_youtube_download_allows_quality_over_upload_limit_for_parts(db, m
         },
         work_dir,
     )
-    assert captured["max_bytes"] == 150_000_000
+    assert captured["max_bytes"] == 1_610_612_736
     sent = delivery.files[-1]
     assert sent["filename"] == "big.mp4"
     assert sent["kind"] == "video"

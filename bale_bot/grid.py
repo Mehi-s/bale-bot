@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, features
 
 from .util import format_duration
 
@@ -54,6 +54,9 @@ _FONT_FILES_REGULAR = (
     "C:/Windows/Fonts/segoeui.ttf",
 )
 _FONT_CACHE: dict[tuple[bool, int], tuple[Any, bool]] = {}
+# Pillow wheels load libfribidi at runtime for Raqm; when present it shapes and
+# reorders RTL text itself, so pre-shaped input would be processed twice.
+_HAS_RAQM = bool(features.check("raqm"))
 
 try:
     import arabic_reshaper
@@ -123,6 +126,24 @@ def _visual(text: str, unicode_ok: bool) -> str:
     return "".join(ordered).strip()
 
 
+def _display(text: str, unicode_ok: bool) -> str:
+    if _HAS_RAQM and unicode_ok:
+        return text
+    return _visual(text, unicode_ok)
+
+
+def _layout_kwargs(text: str, unicode_ok: bool) -> dict[str, Any]:
+    if _HAS_RAQM and unicode_ok and _RTL_RE.search(text):
+        return {"direction": "rtl", "language": "fa"}
+    return {}
+
+
+def _text_length(draw: ImageDraw.ImageDraw, text: str, font: Any, unicode_ok: bool) -> float:
+    shown = _display(text, unicode_ok)
+    kwargs = _layout_kwargs(text, unicode_ok)
+    return float(draw.textlength(shown, font=font, **kwargs))
+
+
 def _draw_text(
     draw: ImageDraw.ImageDraw,
     box_x: int,
@@ -133,11 +154,12 @@ def _draw_text(
     fill: tuple[int, int, int],
     unicode_ok: bool,
 ) -> None:
-    shown = _visual(text, unicode_ok)
+    shown = _display(text, unicode_ok)
+    kwargs = _layout_kwargs(text, unicode_ok)
     x = box_x
     if _RTL_RE.search(text):
-        x = box_x + max(0, box_width - int(draw.textlength(shown, font=font)))
-    draw.text((x, y), shown, font=font, fill=fill)
+        x = box_x + max(0, box_width - int(draw.textlength(shown, font=font, **kwargs)))
+    draw.text((x, y), shown, font=font, fill=fill, **kwargs)
 
 
 def format_views(views: Any) -> str:
@@ -162,14 +184,14 @@ def format_views(views: Any) -> str:
 
 
 def _fit(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: float, unicode_ok: bool) -> str:
-    display = _visual(text, unicode_ok)
-    if draw.textlength(display, font=font) <= max_width:
+    if _text_length(draw, text, font, unicode_ok) <= max_width:
         return text
     trimmed = text
     while trimmed:
         trimmed = trimmed[:-1].rstrip()
-        if draw.textlength(_visual(trimmed + "…", unicode_ok), font=font) <= max_width:
-            return trimmed + "…"
+        candidate = trimmed + "…"
+        if _text_length(draw, candidate, font, unicode_ok) <= max_width:
+            return candidate
     return ""
 
 
@@ -184,7 +206,7 @@ def _wrap(
     truncated = False
     for word in words:
         candidate = f"{current} {word}".strip()
-        if not current or draw.textlength(_visual(candidate, unicode_ok), font=font) <= max_width:
+        if not current or _text_length(draw, candidate, font, unicode_ok) <= max_width:
             current = candidate
             continue
         lines.append(current)
@@ -200,7 +222,7 @@ def _wrap(
         if not lines[-1].endswith("…"):
             lines[-1] += "…" if lines[-1] else "…"
         # _fit may trim the line; make sure the ellipsis still fits.
-        while lines[-1] and draw.textlength(_visual(lines[-1], unicode_ok), font=font) > max_width:
+        while lines[-1] and _text_length(draw, lines[-1], font, unicode_ok) > max_width:
             base = lines[-1][:-2].rstrip() if lines[-1].endswith("…") else lines[-1][:-1]
             lines[-1] = base + "…"
     return lines
@@ -252,11 +274,12 @@ def _badge(
 ) -> None:
     x0, y0, x1, y1 = box
     draw.rounded_rectangle((x0, y0, x1, y1), radius=6, fill=fill)
-    shown = _visual(text, unicode_ok)
-    bbox = draw.textbbox((0, 0), shown, font=font)
+    shown = _display(text, unicode_ok)
+    kwargs = _layout_kwargs(text, unicode_ok)
+    bbox = draw.textbbox((0, 0), shown, font=font, **kwargs)
     tx = x0 + ((x1 - x0) - (bbox[2] - bbox[0])) // 2 - bbox[0]
     ty = y0 + ((y1 - y0) - (bbox[3] - bbox[1])) // 2 - bbox[1]
-    draw.text((tx, ty), shown, font=font, fill=TEXT_MAIN)
+    draw.text((tx, ty), shown, font=font, fill=TEXT_MAIN, **kwargs)
 
 
 def build_video_grid(videos: list[dict[str, Any]], thumbnails: list[bytes | None]) -> bytes:
@@ -297,8 +320,7 @@ def build_video_grid(videos: list[dict[str, Any]], thumbnails: list[bytes | None
         duration = video.get("duration")
         duration_text = format_duration(duration) if isinstance(duration, (int, float)) and duration >= 0 else ""
         if duration_text and duration_text != "نامشخص":
-            shown_duration = _visual(duration_text, badge_unicode)
-            text_width = draw.textlength(shown_duration, font=badge_font)
+            text_width = _text_length(draw, duration_text, badge_font, badge_unicode)
             box_width = int(text_width) + 18
             _badge(
                 draw,

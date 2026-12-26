@@ -13,6 +13,8 @@ import aiosqlite
 
 from .util import iso, now_utc, tehran_day
 
+DEFAULT_MAX_DOWNLOAD_BYTES = 1_610_612_736
+
 SETTING_DEFAULTS: dict[str, Any] = {
     "free_search_limit": 5,
     "free_download_enabled": False,
@@ -20,7 +22,7 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "allowed_qualities": "240,360,480,720",
     "allow_audio": True,
     "max_upload_bytes": 19_000_000,
-    "max_download_bytes": 150_000_000,
+    "max_download_bytes": DEFAULT_MAX_DOWNLOAD_BYTES,
     "metadata_workers": 2,
     "download_workers": 2,
     "queue_max": 25,

@@ -67,20 +67,25 @@ jobs:
           fi
           ffmpeg -version | head -n 1
 
-      - name: Ensure fonts for thumbnail grids
+      - name: Ensure fonts and RTL shaping for thumbnail grids
         shell: bash
         run: |
-          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ]; then
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ] || ! ldconfig -p | grep -q 'libfribidi\.so\.0'; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+            sudo apt-get install -y --no-install-recommends fonts-dejavu-core libfribidi0
           fi
           ls /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+          ldconfig -p | grep libfribidi
 
       - name: Install Python dependencies
         shell: bash
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+
+      - name: Verify Pillow RTL shaping
+        shell: bash
+        run: python -c "from PIL import features; assert features.check('raqm'), 'Pillow Raqm support is required'"
 
       - name: Restore verified encrypted state
         shell: bash
