@@ -25,35 +25,26 @@ jobs:
         shell: bash
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
 
-      - name: Probe lockup structure
+      - name: Probe real channel fallback
         shell: bash
         env:
           PYTHONIOENCODING: utf-8
         run: |
           python - <<'PY'
-          import asyncio, json
+          import asyncio
           from bale_bot.cache import TTLCache
           from bale_bot.config import Config
-          from bale_bot.services.youtube import YoutubeService, _extract_json_object
+          from bale_bot.services.youtube import YoutubeService
 
           async def main():
               service = YoutubeService(Config(bot_token="probe", owners=frozenset(), state_key="x"), TTLCache())
-              html = await service._fetch_html("https://www.youtube.com/@Kouman/videos", max_bytes=4_000_000)
-              data = _extract_json_object(html or "", "ytInitialData")
-              first = []
-              def walk(node):
-                  if len(first) >= 1: return
-                  if isinstance(node, dict):
-                      if isinstance(node.get("lockupViewModel"), dict):
-                          first.append(node["lockupViewModel"]); return
-                      for v in node.values(): walk(v)
-                  elif isinstance(node, list):
-                      for v in node: walk(v)
-              walk(data)
-              dumped = json.dumps(first[0], ensure_ascii=False) if first else "NONE"
-              print("LOCKUP_BEGIN")
-              print(dumped[5000:12000])
-              print("LOCKUP_END")
+              result = await service._html_channel_recent("https://www.youtube.com/@Kouman/videos", 10)
+              if not result:
+                  print("CHANNEL_RESULT NONE")
+                  return
+              print("CHANNEL_RESULT", result["channel"], len(result["videos"]))
+              for v in result["videos"][:3]:
+                  print("  VIDEO", v["id"], v["title"][:40], v["duration"], v["views"], v["thumbnail"][:60])
 
           asyncio.run(main())
           PY

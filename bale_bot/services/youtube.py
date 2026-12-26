@@ -595,6 +595,92 @@ class YoutubeService:
             if len(videos) >= limit:
                 return
             if isinstance(node, dict):
+                lockup = node.get("lockupViewModel")
+                if isinstance(lockup, dict):
+                    content_id = str(lockup.get("contentId") or "")
+                    content_type = str(lockup.get("contentType") or "")
+                    if VIDEO_ID_RE.match(content_id) and "VIDEO" in content_type.upper() and content_id not in seen:
+                        metadata_model = lockup.get("metadata")
+                        metadata_model = (
+                            metadata_model.get("lockupMetadataViewModel")
+                            if isinstance(metadata_model, dict)
+                            else None
+                        )
+                        title = ""
+                        views_text = ""
+                        if isinstance(metadata_model, dict):
+                            title = _text_value(metadata_model.get("title"))
+                            metadata_content = metadata_model.get("metadata")
+                            content_model = (
+                                metadata_content.get("contentMetadataViewModel")
+                                if isinstance(metadata_content, dict)
+                                else None
+                            )
+                            rows = (
+                                content_model.get("metadataRows")
+                                if isinstance(content_model, dict)
+                                else None
+                            )
+                            for row in rows or []:
+                                if not isinstance(row, dict):
+                                    continue
+                                for part in row.get("metadataParts") or []:
+                                    if not isinstance(part, dict):
+                                        continue
+                                    label = str(part.get("accessibilityLabel") or "")
+                                    text = _text_value(part.get("text"))
+                                    if not text:
+                                        continue
+                                    if "view" in label.lower() or "بازدید" in label:
+                                        views_text = text
+                                        break
+                                    if not views_text and _parse_views(text) is not None:
+                                        views_text = text
+                        duration_text = ""
+                        thumbnail = ""
+                        image_model = lockup.get("contentImage")
+                        thumbnail_model = (
+                            image_model.get("thumbnailViewModel")
+                            if isinstance(image_model, dict)
+                            else None
+                        )
+                        if isinstance(thumbnail_model, dict):
+                            image = thumbnail_model.get("image")
+                            if isinstance(image, dict):
+                                sources = image.get("sources")
+                                if isinstance(sources, list):
+                                    for source in sources:
+                                        if isinstance(source, dict) and source.get("url"):
+                                            thumbnail = str(source["url"])
+                            for overlay in thumbnail_model.get("overlays") or []:
+                                if not isinstance(overlay, dict):
+                                    continue
+                                bottom = overlay.get("thumbnailBottomOverlayViewModel")
+                                if not isinstance(bottom, dict):
+                                    continue
+                                for badge in bottom.get("badges") or []:
+                                    if not isinstance(badge, dict):
+                                        continue
+                                    badge_model = badge.get("thumbnailBadgeViewModel")
+                                    if isinstance(badge_model, dict):
+                                        candidate = str(badge_model.get("text") or "")
+                                        if _parse_clock(candidate) is not None:
+                                            duration_text = candidate
+                                            break
+                                if duration_text:
+                                    break
+                        seen.add(content_id)
+                        videos.append(
+                            _video_item(
+                                content_id,
+                                title=title,
+                                channel=name,
+                                duration=duration_text,
+                                views=views_text,
+                                thumbnail=thumbnail,
+                            )
+                        )
+                    return
                 renderer = node.get("videoRenderer") or node.get("gridVideoRenderer")
                 if isinstance(renderer, dict):
                     video_id = str(renderer.get("videoId") or "")

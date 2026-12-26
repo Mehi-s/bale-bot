@@ -497,6 +497,84 @@ async def test_youtube_channel_recent_falls_back_to_html_on_bot_check(make_confi
     assert video["views"] == 1200
 
 
+async def test_youtube_channel_recent_parses_lockup_view_model(make_config, monkeypatch) -> None:
+    fetcher = FakeFetcher()
+    data = {
+        "metadata": {"channelMetadataRenderer": {"title": "Kouman"}},
+        "contents": [
+            {
+                "richItemRenderer": {
+                    "content": {
+                        "lockupViewModel": {
+                            "contentId": "lockup12345",
+                            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                            "contentImage": {
+                                "thumbnailViewModel": {
+                                    "image": {
+                                        "sources": [
+                                            {"url": "https://i.ytimg.com/vi/lockup12345/hq720.jpg", "width": 720, "height": 404}
+                                        ]
+                                    },
+                                    "overlays": [
+                                        {
+                                            "thumbnailBottomOverlayViewModel": {
+                                                "badges": [
+                                                    {
+                                                        "thumbnailBadgeViewModel": {
+                                                            "text": "34:48",
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    ],
+                                }
+                            },
+                            "metadata": {
+                                "lockupMetadataViewModel": {
+                                    "title": {"content": "  شُل کن‌ترین وسایل دنیا  "},
+                                    "metadata": {
+                                        "contentMetadataViewModel": {
+                                            "metadataRows": [
+                                                {
+                                                    "metadataParts": [
+                                                        {
+                                                            "text": {"content": "935K"},
+                                                            "accessibilityLabel": "935 thousand views",
+                                                        },
+                                                        {
+                                                            "text": {"content": "1d ago"},
+                                                            "accessibilityLabel": "1 day ago",
+                                                        },
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        ],
+    }
+    html = "<html><script>var ytInitialData = " + json.dumps(data, ensure_ascii=False) + ";</script></html>"
+    fetcher.add("https://www.youtube.com/@Kouman/videos", html)
+    patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    result = await service.channel_recent("@Kouman", limit=5)
+    assert result["channel"] == "Kouman"
+    assert len(result["videos"]) == 1
+    video = result["videos"][0]
+    assert video["id"] == "lockup12345"
+    assert video["title"] == "شُل کن‌ترین وسایل دنیا"
+    assert video["channel"] == "Kouman"
+    assert video["duration"] == 34 * 60 + 48
+    assert video["views"] == 935_000
+    assert video["thumbnail"] == "https://i.ytimg.com/vi/lockup12345/hq720.jpg"
+
+
 # --------------------------------------------------------------------------- youtube formats
 
 
