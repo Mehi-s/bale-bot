@@ -391,3 +391,28 @@ async def test_tehran_day_start_is_iso() -> None:
     start = datetime.fromisoformat(tehran_day_start(now))
     assert start == datetime(2026, 3, 20, 20, 30, tzinfo=UTC)
     assert start.astimezone(timezone(timedelta(hours=3, minutes=30))).hour == 0
+
+
+async def test_pinned_resolver_builds_aiohttp_resolve_results() -> None:
+    import socket
+
+    from bale_bot.http import PinnedResolver
+
+    resolver = PinnedResolver()
+    resolver.pinned["example.com"] = ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+    results = await resolver.resolve("example.com", 443, family=socket.AF_UNSPEC)
+    assert [item["host"] for item in results] == ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+    assert results[0] == {
+        "hostname": "example.com",
+        "host": "93.184.216.34",
+        "port": 443,
+        "family": socket.AF_INET,
+        "proto": socket.IPPROTO_TCP,
+        "flags": socket.AI_NUMERICHOST,
+    }
+    assert results[1]["family"] == socket.AF_INET6
+    v6_only = await resolver.resolve("example.com", 443, family=socket.AF_INET6)
+    assert [item["host"] for item in v6_only] == ["2606:2800:220:1:248:1893:25c8:1946"]
+    resolver.pinned["v4.example.com"] = ["93.184.216.34"]
+    with pytest.raises(OSError):
+        await resolver.resolve("v4.example.com", 443, family=socket.AF_INET6)

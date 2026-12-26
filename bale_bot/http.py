@@ -142,8 +142,16 @@ class PinnedResolver(AbstractResolver):
             fam = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
             if family not in (socket.AF_UNSPEC, fam, 0):
                 continue
-            sockaddr = (address, port, 0, 0) if fam == socket.AF_INET6 else (address, port)
-            results.append(ResolveResult(host, address, port, fam, socket.IPPROTO_TCP, sockaddr))
+            results.append(
+                ResolveResult(
+                    hostname=host,
+                    host=address,
+                    port=port,
+                    family=fam,
+                    proto=socket.IPPROTO_TCP,
+                    flags=socket.AI_NUMERICHOST,
+                )
+            )
         if not results:
             raise OSError(f"no public address for {host}")
         return results
