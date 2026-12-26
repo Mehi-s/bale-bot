@@ -52,7 +52,7 @@ jobs:
               walk(data)
               dumped = json.dumps(first[0], ensure_ascii=False) if first else "NONE"
               print("LOCKUP_BEGIN")
-              print(dumped[:5000])
+              print(dumped[5000:12000])
               print("LOCKUP_END")
 
           asyncio.run(main())
