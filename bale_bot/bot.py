@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from typing import Any
 
@@ -16,6 +15,8 @@ from .delivery import Delivery, DeliveryError
 from .jobs import JobManager, ikb, url_button
 from .payments import PaymentService
 from .quota import DOWNLOAD_KINDS, QuotaError, QuotaService
+from .services.errors import ServiceError
+from .services.github import parse_github_input
 from .storage import Database
 from .util import esc, format_bytes, format_tehran, safe_url
 
@@ -41,8 +42,8 @@ PROMPTS: dict[str, str] = {
     "web_search": "🌐 <b>جستجوی وب</b>\n\nعبارت جستجو را بفرستید.\nمثال: بهترین زبان‌های برنامه‌نویسی ۲۰۲۶",
     "read_page": "📄 <b>خواندن صفحه وب</b>\n\nنشانی کامل صفحه را بفرستید.\nمثال: https://example.com/article\n\nمتن اصلی صفحه استخراج و همراه با فایل متنی ارسال می‌شود.",
     "url_file": "📥 <b>دانلود فایل از نشانی</b>\n\nنشانی مستقیم فایل را بفرستید (http یا https).\nمثال: https://example.com/file.pdf\n\n💎 این قابلیت ویژه کاربران پریمیوم است.",
-    "gh_search": "🐙 <b>جستجوی مخزن گیت‌هاب</b>\n\nعبارت جستجو را بفرستید.\nمثال: telegram bot python",
-    "gh_repo_input": "📦 <b>مشاهده مخزن گیت‌هاب</b>\n\nنام مخزن را به شکل owner/repo بفرستید.\nمثال: python/cpython",
+    "gh_search": "🐙 <b>جستجوی مخزن گیت‌هاب</b>\n\nعبارت جستجو را بفرستید.\nمثال: telegram bot python\n\nبرای باز کردن مستقیم، نشانی مخزن، نسخه‌ها یا پوشه‌ها را هم می‌پذیریم؛ مثل https://github.com/python/cpython",
+    "gh_repo_input": "📦 <b>مشاهده مخزن گیت‌هاب</b>\n\nنام مخزن به شکل owner/repo یا نشانی کامل گیت‌هاب را بفرستید.\nمثال: python/cpython یا https://github.com/python/cpython\n\nنشانی نسخه‌ها (releases) یا پوشه‌های مخزن (tree) هم پذیرفته می‌شود.",
     "support_message": "✍️ <b>ارسال پیام به پشتیبانی</b>\n\nپیام خود را بنویسید تا تیکت جدید ثبت شود. پاسخ پشتیبانی در همین گفتگو برای شما ارسال می‌شود.",
     "buy_coupon": "🏷 کد تخفیف خود را وارد کنید.",
 }
@@ -55,7 +56,34 @@ COMMANDS = [
     {"command": "help", "description": "راهنمای قابلیت‌ها"},
     {"command": "cancel", "description": "لغو عملیات جاری"},
 ]
-REPO_INPUT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+
+
+def _github_job_for(parsed: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    view = parsed.get("view")
+    repo = parsed.get("repo")
+    if view == "browse":
+        return "github_browse", {"repo": repo, "path": parsed.get("path") or ""}
+    if view == "releases":
+        return "github_releases", {"repo": repo}
+    if view == "release":
+        return "github_release", {"repo": repo, "tag": parsed.get("tag") or ""}
+    return "github_repo", {"repo": repo}
+
+
+def _looks_like_github_link(text: str) -> bool:
+    low = text.strip().lower()
+    if not low or any(ch.isspace() for ch in low):
+        return False
+    prefixes = (
+        "https://github.com/",
+        "http://github.com/",
+        "github.com/",
+        "www.github.com/",
+        "https://www.github.com/",
+        "http://www.github.com/",
+        "git@github.com:",
+    )
+    return low.startswith(prefixes)
 
 
 class Bot:
@@ -487,7 +515,7 @@ class Bot:
         elif text == BTN_GITHUB:
             keyboard = ikb([
                 [{"text": "🔎 جستجوی مخزن", "callback_data": "ask:gh_search"}],
-                [{"text": "📦 مشاهده مخزن (owner/repo)", "callback_data": "ask:gh_repo_input"}],
+                [{"text": "📦 مشاهده مخزن (owner/repo یا لینک)", "callback_data": "ask:gh_repo_input"}],
             ])
             await self._send(
                 chat_id,
@@ -537,13 +565,24 @@ class Bot:
             kind = "webpage" if action == "read_page" else "url_file"
             await self._enqueue(user_id, chat_id, kind, {"url": text}, update_id)
         elif action == "gh_search":
-            await self._enqueue(user_id, chat_id, "github_search", {"query": text}, update_id)
-        elif action == "gh_repo_input":
-            repo = text.strip().strip("/")
-            if not REPO_INPUT_RE.match(repo):
-                await self._send(chat_id, "⚠️ نام مخزن باید به شکل owner/repo باشد. مثال: python/cpython")
+            if not _looks_like_github_link(text):
+                await self._enqueue(user_id, chat_id, "github_search", {"query": text}, update_id)
                 return
-            await self._enqueue(user_id, chat_id, "github_repo", {"repo": repo}, update_id)
+            try:
+                parsed = parse_github_input(text)
+            except ServiceError as exc:
+                await self._send(chat_id, f"⚠️ {esc(exc.message)}")
+                return
+            kind, args = _github_job_for(parsed)
+            await self._enqueue(user_id, chat_id, kind, args, update_id)
+        elif action == "gh_repo_input":
+            try:
+                parsed = parse_github_input(text)
+            except ServiceError as exc:
+                await self._send(chat_id, f"⚠️ {esc(exc.message)}")
+                return
+            kind, args = _github_job_for(parsed)
+            await self._enqueue(user_id, chat_id, kind, args, update_id)
         elif action == "support_message":
             ticket_id = await self._create_ticket(user_id, text)
             await self._send(
@@ -840,6 +879,12 @@ class Bot:
         if kind == "yt_video" and action == "fmt":
             await answer("در حال دریافت کیفیت‌ها…")
             await self._enqueue(user_id, chat_id, "youtube_formats", {"url": payload.get("url")}, update_id)
+        elif kind == "yt_search" and action == "page":
+            await answer("در حال دریافت صفحه…")
+            await self._enqueue(
+                user_id, chat_id, "youtube_search_page",
+                {"query": payload.get("query"), "page": payload.get("page")}, update_id,
+            )
         elif kind == "yt_channel" and action == "recent":
             await answer("در حال دریافت ویدیوهای اخیر…")
             await self._enqueue(user_id, chat_id, "youtube_channel_recent", {"channel": payload.get("url")}, update_id)
@@ -855,6 +900,12 @@ class Bot:
         elif kind == "gh_repo" and action == "releases":
             await answer()
             await self._enqueue(user_id, chat_id, "github_releases", {"repo": payload.get("repo")}, update_id)
+        elif kind == "gh_release" and action == "open":
+            await answer()
+            await self._enqueue(
+                user_id, chat_id, "github_release",
+                {"repo": payload.get("repo"), "tag": payload.get("tag")}, update_id,
+            )
         elif kind == "gh_browse" and action == "open":
             await answer()
             await self._enqueue(

@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, unquote
 
 from ..cache import TTLCache
 from ..config import Config
@@ -11,7 +11,56 @@ from ..http import FetchError, SafeFetcher, TooLargeError
 from .errors import ServiceError
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+GITHUB_URL_RE = re.compile(r"^(?:https?://)?(?:www\.)?github\.com/(?P<rest>.+)$", re.IGNORECASE)
+GITHUB_SSH_RE = re.compile(r"^git@github\.com:(?P<rest>[^\s]+)$", re.IGNORECASE)
 API = "https://api.github.com"
+REPO_INPUT_ERROR_LINK = "نام مخزن باید به شکل owner/repo باشد یا نشانی کامل github.com. مثال: https://github.com/python/cpython"
+
+
+def _validate_repo_value(value: str) -> str:
+    text = (value or "").strip().strip("/")
+    if not REPO_RE.match(text) or text.startswith(".") or "/.." in text:
+        raise ServiceError(REPO_INPUT_ERROR_LINK)
+    return text
+
+
+def parse_github_input(value: str) -> dict[str, Any]:
+    text = (value or "").strip()
+    if not text:
+        raise ServiceError(REPO_INPUT_ERROR_LINK)
+    ssh_match = GITHUB_SSH_RE.match(text)
+    url_match = GITHUB_URL_RE.match(text) if not ssh_match else None
+    if not ssh_match and not url_match:
+        return {"repo": _validate_repo_value(text), "view": "repo", "tag": None, "path": ""}
+    rest = (ssh_match or url_match).group("rest")
+    rest = rest.split("?")[0].split("#")[0]
+    parts = [part for part in rest.replace("\\", "/").split("/") if part]
+    if len(parts) < 2:
+        raise ServiceError(REPO_INPUT_ERROR_LINK)
+    repo_part = parts[1]
+    if repo_part.lower().endswith(".git"):
+        repo_part = repo_part[:-4]
+    repo = _validate_repo_value(f"{parts[0]}/{repo_part}")
+    view = "repo"
+    tag: str | None = None
+    path = ""
+    tail = parts[2:]
+    if tail:
+        section = tail[0]
+        if section == "releases":
+            if len(tail) >= 3 and tail[1] == "tag":
+                tag = unquote("/".join(tail[2:])).strip()
+                if not tag or ".." in tag or "\\" in tag:
+                    raise ServiceError("برچسب نسخه در نشانی گیت‌هاب معتبر نیست.")
+                view = "release"
+            else:
+                view = "releases"
+        elif section in {"tree", "blob"}:
+            view = "browse"
+            path = "/".join(unquote(piece) for piece in tail[2:])
+            if ".." in path.split("/") or "\\" in path:
+                raise ServiceError("مسیر داخل مخزن معتبر نیست.")
+    return {"repo": repo, "view": view, "tag": tag, "path": path}
 
 
 class GithubService:
@@ -82,10 +131,7 @@ class GithubService:
         return await self.cache.get_or_load(f"gh:search:{text.lower()}:{limit}", 300, load)
 
     def _validate(self, repo: str) -> str:
-        value = (repo or "").strip().strip("/")
-        if not REPO_RE.match(value) or value.startswith(".") or "/.." in value:
-            raise ServiceError("نام مخزن باید به شکل owner/repo باشد.")
-        return value
+        return parse_github_input(repo)["repo"]
 
     async def repo_info(self, repo: str) -> dict[str, Any]:
         full_name = self._validate(repo)

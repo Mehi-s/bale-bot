@@ -192,8 +192,11 @@ class Delivery:
 
     @staticmethod
     def _make_zip(source: Path, dest: Path, arcname: str, compresslevel: int = 6) -> None:
+        clean = arcname.strip("/\\") or source.name
+        inner_name = clean.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] or source.name
+        folder = Path(inner_name).stem.strip() or "file"
         with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel) as archive:
-            archive.write(source, arcname=arcname)
+            archive.write(source, arcname=f"{folder}/{inner_name}")
 
     @staticmethod
     def _split_file(source: Path, chunk_size: int, work_dir: Path | None = None) -> list[Path]:

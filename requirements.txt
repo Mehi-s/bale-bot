@@ -1,8 +1,10 @@
 aiohttp>=3.10,<4
 aiosqlite>=0.20,<1
+arabic-reshaper>=3,<4
 beautifulsoup4>=4.12,<5
 cryptography>=43
 ddgs>=9,<10
+pillow>=10,<13
 python-dotenv>=1.0,<2
 tzdata>=2024.1
 yt-dlp>=2025.1.1

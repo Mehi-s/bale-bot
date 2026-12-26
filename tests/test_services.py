@@ -9,11 +9,12 @@ import pytest
 from bale_bot.cache import TTLCache
 from bale_bot.http import DownloadResult, FetchError, TooLargeError
 from bale_bot.services.errors import ServiceError
-from bale_bot.services.github import GithubService
+from bale_bot.services.github import GithubService, parse_github_input
 from bale_bot.services.reader import ReaderService, _decode
 from bale_bot.services.search import SearchService
 from bale_bot.services.telegram_web import TelegramWebService, parse_channel_input
 from bale_bot.services.youtube import (
+    YOUTUBE_CLIENT_ATTEMPTS,
     YoutubeService,
     make_temp_dir,
     normalize_channel_input,
@@ -480,6 +481,60 @@ async def test_youtube_download_video_audio_and_limits(make_config, tmp_path: Pa
 
     with pytest.raises(ServiceError, match="نشانی ویدیو معتبر نیست"):
         await service.download("https://example.com/x", tmp_path / "bad", audio=False, max_bytes=100)
+
+
+async def test_youtube_client_fallback_recovers_from_bot_check(make_config, monkeypatch) -> None:
+    info = {
+        "title": "Recovered",
+        "channel": "Ch",
+        "duration": 60,
+        "formats": [{"vcodec": "avc1", "acodec": "mp4a", "height": 720, "ext": "mp4", "filesize": 1_000_000}],
+    }
+    calls: list[list[str]] = []
+
+    async def run(self: YoutubeService, args: list[str], timeout: float = 60) -> tuple[int, str, str]:
+        calls.append(list(args))
+        if len(calls) == 1:
+            return 1, "", "ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser"
+        return 0, json.dumps(info), ""
+
+    monkeypatch.setattr(YoutubeService, "_run", run)
+    service = YoutubeService(make_config(), TTLCache(), FakeFetcher())
+    result = await service.video_formats("https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[720], max_duration=600)
+    assert result["title"] == "Recovered"
+    assert len(calls) == 2
+    assert "youtube:player_client=tv" in calls[0]
+    assert "youtube:player_client=tv_samsung" in calls[1]
+
+
+async def test_youtube_client_fallback_exhausts_and_raises_bot_check(make_config, monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    async def run(self: YoutubeService, args: list[str], timeout: float = 60) -> tuple[int, str, str]:
+        calls.append(list(args))
+        return 1, "", "ERROR: Sign in to confirm you're not a bot"
+
+    monkeypatch.setattr(YoutubeService, "_run", run)
+    service = YoutubeService(make_config(), TTLCache(), FakeFetcher())
+    with pytest.raises(ServiceError, match="بررسی ربات") as exc:
+        await service.video_formats("https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[720], max_duration=600)
+    assert exc.value.code == "bot_check" and exc.value.retryable is True
+    assert len(calls) == len(YOUTUBE_CLIENT_ATTEMPTS)
+    assert calls[-1].count("--extractor-args") == 0
+
+
+async def test_youtube_client_fallback_stops_on_permanent_error(make_config, tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    async def run(self: YoutubeService, args: list[str], timeout: float = 60) -> tuple[int, str, str]:
+        calls.append(list(args))
+        return 1, "", "ERROR: Private video. Sign in if you've been granted access"
+
+    monkeypatch.setattr(YoutubeService, "_run", run)
+    service = YoutubeService(make_config(), TTLCache(), FakeFetcher())
+    with pytest.raises(ServiceError, match="خصوصی"):
+        await service.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "private", height=720, audio=False, max_bytes=10)
+    assert len(calls) == 1
 
 
 def test_youtube_make_temp_dir(tmp_path: Path) -> None:
@@ -1220,3 +1275,66 @@ async def test_reader_error_mapping() -> None:
         await service.read("https://example.com/file.pdf")
     with pytest.raises(ServiceError, match="متن قابل خواندنی در این صفحه پیدا نشد"):
         await service.read("https://example.com/empty")
+
+
+def test_parse_github_input_accepts_plain_and_links() -> None:
+    assert parse_github_input("owner/repo") == {"repo": "owner/repo", "view": "repo", "tag": None, "path": ""}
+    assert parse_github_input("  owner/repo/  ") == {"repo": "owner/repo", "view": "repo", "tag": None, "path": ""}
+    for value in (
+        "https://github.com/owner/repo",
+        "http://www.github.com/owner/repo/",
+        "https://github.com/owner/repo.git",
+        "github.com/owner/repo",
+        "www.github.com/owner/repo?tab=readme#top",
+        "git@github.com:owner/repo.git",
+    ):
+        assert parse_github_input(value) == {"repo": "owner/repo", "view": "repo", "tag": None, "path": ""}
+    assert parse_github_input("https://github.com/owner/repo/releases")["view"] == "releases"
+    assert parse_github_input("https://github.com/owner/repo/releases/tag/v1.2.3") == {
+        "repo": "owner/repo",
+        "view": "release",
+        "tag": "v1.2.3",
+        "path": "",
+    }
+    assert parse_github_input("https://github.com/owner/repo/releases/tag/v1%2Bbuild")["tag"] == "v1+build"
+    assert parse_github_input("https://github.com/owner/repo/tree/main/src/app") == {
+        "repo": "owner/repo",
+        "view": "browse",
+        "tag": None,
+        "path": "src/app",
+    }
+    assert parse_github_input("https://github.com/owner/repo/blob/main/My%20File.md") == {
+        "repo": "owner/repo",
+        "view": "browse",
+        "tag": None,
+        "path": "My File.md",
+    }
+    assert parse_github_input("https://github.com/owner/repo/tree/main")["path"] == ""
+    assert parse_github_input("https://github.com/owner/repo/issues")["view"] == "repo"
+    for bad in (
+        "",
+        "nope",
+        "owner/..",
+        "owner/repo?x=1",
+        "https://github.com/owner",
+        "https://gitlab.com/owner/repo",
+        "git@github.com:owner",
+    ):
+        with pytest.raises(ServiceError, match="نام مخزن باید به شکل owner/repo باشد"):
+            parse_github_input(bad)
+    with pytest.raises(ServiceError, match="مسیر داخل مخزن معتبر نیست"):
+        parse_github_input("https://github.com/owner/repo/tree/main/../etc")
+    with pytest.raises(ServiceError, match="برچسب نسخه"):
+        parse_github_input("https://github.com/owner/repo/releases/tag/..")
+
+
+async def test_github_repo_info_accepts_url(make_config) -> None:
+    fetcher = FakeFetcher()
+    fetcher.add(
+        "https://api.github.com/repos/owner/repo",
+        *_json_route({"full_name": "owner/repo", "default_branch": "main"}),
+    )
+    service = GithubService(make_config(), TTLCache(), fetcher)
+    info = await service.repo_info("https://github.com/owner/repo/releases")
+    assert info["full_name"] == "owner/repo"
+    assert info["url"] == "https://github.com/owner/repo"

@@ -67,6 +67,15 @@ jobs:
           fi
           ffmpeg -version | head -n 1
 
+      - name: Ensure fonts for thumbnail grids
+        shell: bash
+        run: |
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          fi
+          ls /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+
       - name: Install Python dependencies
         shell: bash
         run: |

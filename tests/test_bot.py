@@ -517,3 +517,49 @@ async def test_unknown_command_from_owner_shows_admin_in_keyboard(make_bot) -> N
     await h.bot.handle_update(msg(1, "/nope", user_id=900001))
     labels = [b["text"] for b in _buttons(h.delivery.last(900001)["keyboard"])]
     assert BTN_ADMIN in labels
+
+
+async def test_github_url_input_and_new_callbacks(db: Database, make_bot) -> None:
+    h = make_bot()
+    await db.set_setting("active_jobs_per_user", 20)
+
+    await h.bot.handle_update(cb(1, "ask:gh_repo_input"))
+    await h.bot.handle_update(msg(2, "https://github.com/python/cpython"))
+    assert (await _jobs(db))[-1]["kind"] == "github_repo"
+    assert json.loads((await _jobs(db))[-1]["args"]) == {"repo": "python/cpython"}
+
+    await h.bot.handle_update(cb(3, "ask:gh_repo_input"))
+    await h.bot.handle_update(msg(4, "https://github.com/python/cpython/releases"))
+    assert (await _jobs(db))[-1]["kind"] == "github_releases"
+    assert json.loads((await _jobs(db))[-1]["args"]) == {"repo": "python/cpython"}
+
+    await h.bot.handle_update(cb(5, "ask:gh_repo_input"))
+    await h.bot.handle_update(msg(6, "https://github.com/python/cpython/releases/tag/v3.12.0"))
+    assert (await _jobs(db))[-1]["kind"] == "github_release"
+    assert json.loads((await _jobs(db))[-1]["args"]) == {"repo": "python/cpython", "tag": "v3.12.0"}
+
+    await h.bot.handle_update(cb(7, "ask:gh_repo_input"))
+    await h.bot.handle_update(msg(8, "github.com/python/cpython/tree/main/Lib/json"))
+    assert (await _jobs(db))[-1]["kind"] == "github_browse"
+    assert json.loads((await _jobs(db))[-1]["args"]) == {"repo": "python/cpython", "path": "Lib/json"}
+
+    count = len(await _jobs(db))
+    await h.bot.handle_update(cb(9, "ask:gh_repo_input"))
+    await h.bot.handle_update(msg(10, "https://github.com/python"))
+    assert "owner/repo" in h.delivery.last(500)["text"]
+    assert len(await _jobs(db)) == count
+
+    await h.bot.handle_update(cb(11, "ask:gh_search"))
+    await h.bot.handle_update(msg(12, "https://github.com/psf/requests"))
+    assert (await _jobs(db))[-1]["kind"] == "github_repo"
+    assert json.loads((await _jobs(db))[-1]["args"]) == {"repo": "psf/requests"}
+
+    page = await db.add_choice(500, 500, "yt_search", {"query": "python", "page": 2})
+    await h.bot.handle_update(cb(13, f"c:{page}:page"))
+    assert (await _jobs(db))[-1]["kind"] == "youtube_search_page"
+    assert json.loads((await _jobs(db))[-1]["args"]) == {"query": "python", "page": 2}
+
+    release = await db.add_choice(500, 500, "gh_release", {"repo": "o/r", "tag": "v1"})
+    await h.bot.handle_update(cb(14, f"c:{release}:open"))
+    assert (await _jobs(db))[-1]["kind"] == "github_release"
+    assert json.loads((await _jobs(db))[-1]["args"]) == {"repo": "o/r", "tag": "v1"}

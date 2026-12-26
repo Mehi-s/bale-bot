@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urlsplit, urlunsplit
@@ -16,6 +17,34 @@ from .errors import ServiceError
 
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+YOUTUBE_CLIENT_ATTEMPTS: tuple[str | None, ...] = (
+    "tv",
+    "tv_samsung",
+    "tv_downgraded",
+    "web_embedded",
+    "android_vr",
+    "ios",
+    "visionos",
+    "ios_producer",
+    "android",
+    "mweb",
+    "web_safari",
+    None,
+)
+_CLIENT_FAILURE_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "bot check",
+    "confirm you're not a bot",
+    "po_token",
+    "po token",
+    "player response",
+    "failed to extract",
+    "unable to extract",
+    "requested format is not available",
+    "not available on this app",
+    "client",
+)
 
 
 def _clean(text: Any, limit: int = 120) -> str:
@@ -133,14 +162,14 @@ class YoutubeService:
 
     def _friendly_error(self, stderr: str) -> ServiceError:
         low = stderr.lower()
-        if "sign in to confirm" in low or "bot" in low and "check" in low:
+        if "age" in low and ("restricted" in low or "confirm your age" in low):
+            return ServiceError("این ویدیو به دلیل محدودیت سنی قابل دریافت نیست.")
+        if "sign in to confirm" in low or "not a bot" in low or ("bot" in low and "check" in low):
             return ServiceError(
                 "یوتیوب موقتاً درخواست را به دلیل بررسی ربات رد کرد. کمی بعد دوباره تلاش کنید.",
                 retryable=True,
                 code="bot_check",
             )
-        if "age" in low and "restricted" in low:
-            return ServiceError("این ویدیو به دلیل محدودیت سنی قابل دریافت نیست.")
         if "private video" in low:
             return ServiceError("این ویدیو خصوصی است و قابل دریافت نیست.")
         if "video unavailable" in low or "not available" in low or "removed" in low:
@@ -152,6 +181,42 @@ class YoutubeService:
         if "ffmpeg" in low or "ffprobe" in low:
             return ServiceError("ابزار تبدیل ویدیو روی سرور در دسترس نیست.", retryable=False, code="ffmpeg")
         return ServiceError("دریافت اطلاعات از یوتیوب ناموفق بود. کمی بعد دوباره تلاش کنید.", retryable=True)
+
+    @staticmethod
+    def _client_error_retryable(stderr: str, error: ServiceError) -> bool:
+        if error.code == "bot_check":
+            return True
+        if error.message.startswith("این ویدیو") or "حق نشر" in error.message or error.code == "ffmpeg":
+            return False
+        low = stderr.lower()
+        return any(marker in low for marker in _CLIENT_FAILURE_MARKERS)
+
+    async def _run_with_clients(self, args: list[str], *, timeout: float = 60) -> tuple[int, str, str]:
+        """Run yt-dlp with alternate player clients until one is not bot-checked."""
+        deadline = time.monotonic() + timeout
+        last_code, last_stdout, last_stderr = 1, "", ""
+        last_error: ServiceError | None = None
+        for client in YOUTUBE_CLIENT_ATTEMPTS:
+            remaining = deadline - time.monotonic()
+            if remaining <= 3:
+                break
+            client_args = ["--extractor-args", f"youtube:player_client={client}"] if client else []
+            attempt = self._common_args() + client_args + args
+            try:
+                code, stdout, stderr = await self._run(attempt, timeout=remaining)
+            except ServiceError as exc:
+                last_error = exc
+                continue
+            if code == 0:
+                return code, stdout, stderr
+            last_code, last_stdout, last_stderr = code, stdout, stderr
+            error = self._friendly_error(stderr)
+            last_error = error
+            if not self._client_error_retryable(stderr, error):
+                raise error
+        if last_error is not None:
+            raise last_error
+        return last_code, last_stdout, last_stderr
 
     async def search_videos(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
         text = _clean(query, 150)
@@ -349,8 +414,8 @@ class YoutubeService:
         canonical = f"https://www.youtube.com/watch?v={video_id}"
 
         async def load() -> dict[str, Any]:
-            args = self._common_args() + ["--dump-single-json", "--no-playlist", canonical]
-            code, stdout, stderr = await self._run(args, timeout=60)
+            args = ["--dump-single-json", "--no-playlist", canonical]
+            code, stdout, stderr = await self._run_with_clients(args, timeout=45)
             if code != 0:
                 raise self._friendly_error(stderr)
             try:
@@ -434,7 +499,7 @@ class YoutubeService:
             raise ServiceError("نشانی ویدیو معتبر نیست.")
         dest_dir.mkdir(parents=True, exist_ok=True)
         output_template = str(dest_dir / f"{video_id}.%(ext)s")
-        args = self._common_args() + ["--no-playlist", "--restrict-filenames", "-o", output_template]
+        args = ["--no-playlist", "--restrict-filenames", "-o", output_template]
         if audio:
             args += [
                 "-f",
@@ -462,7 +527,7 @@ class YoutubeService:
                 "after_move:filepath",
             ]
         args.append(f"https://www.youtube.com/watch?v={video_id}")
-        code, stdout, stderr = await self._run(args, timeout=240)
+        code, stdout, stderr = await self._run_with_clients(args, timeout=240)
         if code != 0:
             raise self._friendly_error(stderr)
         paths = [line.strip() for line in stdout.splitlines() if line.strip()]

@@ -643,3 +643,178 @@ async def test_telegram_recent_sends_text_photo_video_with_budget(db, make_confi
     assert "should be cut" not in all_texts
     assert "سقف رسانه‌های قابل ارسال" in all_texts
     assert any("⚠️" in item["text"] for item in delivery.texts) is False
+
+
+async def test_youtube_search_grid_pages_and_navigation(db, make_config, tmp_path):
+    manager, quota, fetcher, delivery = make_manager(db, make_config)
+    requested: dict[str, int] = {}
+
+    async def search_videos(query: str, limit: int):
+        requested["limit"] = limit
+        return [
+            {
+                "id": f"vid{index:08d}",
+                "title": f"Video {index}",
+                "url": f"https://www.youtube.com/watch?v=vid{index:08d}",
+                "channel": f"Channel {index}",
+                "duration": 30 + index,
+                "views": index * 1000,
+                "thumbnail": f"https://img.example.com/{index}.jpg",
+            }
+            for index in range(1, 21)
+        ]
+
+    manager.youtube.search_videos = search_videos  # type: ignore[method-assign]
+    job = {"id": "jyt", "user_id": 560, "chat_id": 560}
+
+    await manager._do_youtube_search(job, {"query": "python"}, tmp_path)
+    assert requested["limit"] == 24
+    assert len(delivery.photos) == 1
+    photo = delivery.photos[0]
+    assert photo["photo"][:2] == b"\xff\xd8"
+    assert "صفحه 1 از 3" in photo["caption"]
+    rows = photo["keyboard"]["inline_keyboard"]
+    assert [len(row) for row in rows] == [2, 2, 2, 2, 1]
+    assert rows[0][0]["text"] == "▶️ 1" and rows[3][1]["text"] == "▶️ 8"
+    assert rows[4][0]["text"] == "صفحه بعد ➡️"
+    first_choice = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows[0][0]["callback_data"].split(":")[1],)
+    )
+    assert first_choice["kind"] == "yt_video"
+    assert json.loads(first_choice["payload"]) == {
+        "url": "https://www.youtube.com/watch?v=vid00000001",
+        "title": "Video 1",
+        "channel": "Channel 1",
+    }
+    next_choice = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows[4][0]["callback_data"].split(":")[1],)
+    )
+    assert next_choice["kind"] == "yt_search"
+    assert json.loads(next_choice["payload"]) == {"query": "python", "page": 2}
+
+    delivery.photos.clear()
+    await manager._do_youtube_search(job, {"query": "python", "page": 2}, tmp_path)
+    page2 = delivery.photos[-1]
+    assert "صفحه 2 از 3" in page2["caption"]
+    rows2 = page2["keyboard"]["inline_keyboard"]
+    assert [len(row) for row in rows2] == [2, 2, 2, 2, 2]
+    assert rows2[0][0]["text"] == "▶️ 9" and rows2[3][1]["text"] == "▶️ 16"
+    assert [button["text"] for button in rows2[4]] == ["◀️ صفحه قبل", "صفحه بعد ➡️"]
+    back_choice = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows2[4][0]["callback_data"].split(":")[1],)
+    )
+    assert json.loads(back_choice["payload"]) == {"query": "python", "page": 1}
+    assert back_choice["kind"] == "yt_search"
+
+    delivery.photos.clear()
+    await manager._do_youtube_search(job, {"query": "python", "page": 3}, tmp_path)
+    page3 = delivery.photos[-1]
+    assert "صفحه 3 از 3" in page3["caption"]
+    rows3 = page3["keyboard"]["inline_keyboard"]
+    assert [len(row) for row in rows3] == [2, 2, 1]
+    assert [button["text"] for button in rows3[2]] == ["◀️ صفحه قبل"]
+
+    with pytest.raises(ServiceError, match="صفحه موردنظر"):
+        await manager._do_youtube_search(job, {"query": "python", "page": 4}, tmp_path)
+
+
+async def test_youtube_search_page_job_is_not_search_charged(db, make_config):
+    manager, quota, _, _ = make_manager(db, make_config)
+    job_id, created = await quota.admit_job(
+        user_id=561,
+        chat_id=561,
+        kind="youtube_search_page",
+        args={"query": "x", "page": 2},
+        lane="metadata",
+    )
+    assert created is True
+    assert (await _user(db, 561))["search_used"] == 0
+    row = await db.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+    assert row["search_reserved"] == 0 and row["lane"] == "metadata"
+
+
+async def test_github_releases_compact_list_and_detail(db, make_config):
+    manager, quota, _, delivery = make_manager(db, make_config)
+    releases = [
+        {
+            "tag": "v2.0",
+            "name": "Version Two",
+            "prerelease": False,
+            "published_at": "2026-01-02T03:04:05Z",
+            "body": "Release notes here",
+            "assets": [
+                {
+                    "id": 1,
+                    "name": "app.zip",
+                    "size": 2048,
+                    "download_url": "https://github.com/o/r/releases/download/v2.0/app.zip",
+                    "content_type": "application/zip",
+                },
+                {
+                    "id": 2,
+                    "name": "huge.bin",
+                    "size": 999_999_999_999,
+                    "download_url": "https://github.com/o/r/releases/download/v2.0/huge.bin",
+                    "content_type": "",
+                },
+            ],
+        },
+        {
+            "tag": "v1.0",
+            "name": "v1.0",
+            "prerelease": True,
+            "published_at": "2025-12-01T00:00:00Z",
+            "body": "",
+            "assets": [],
+        },
+    ]
+    limits: list[int] = []
+
+    async def list_releases(repo: str, limit: int = 6):
+        limits.append(limit)
+        return releases
+
+    manager.github.list_releases = list_releases  # type: ignore[method-assign]
+    job = {"id": "jgh", "user_id": 562, "chat_id": 562}
+
+    await manager._do_github_releases(job, {"repo": "o/r"}, Path("."))
+    assert len(delivery.texts) == 1
+    compact = delivery.texts[0]
+    assert "نسخه‌های مخزن o/r" in compact["text"]
+    rows = compact["keyboard"]["inline_keyboard"]
+    labels = [row[0]["text"] for row in rows]
+    assert labels[0] == "🏷 v2.0 • 2 فایل"
+    assert labels[1] == "🏷 v1.0 (پیش‌انتشار) • 0 فایل"
+    assert labels[2].startswith("⬅️ بازگشت به مخزن")
+    first = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows[0][0]["callback_data"].split(":")[1],)
+    )
+    assert first["kind"] == "gh_release"
+    assert json.loads(first["payload"]) == {"repo": "o/r", "tag": "v2.0"}
+    back = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows[2][0]["callback_data"].split(":")[1],)
+    )
+    assert back["kind"] == "gh_repo"
+    assert json.loads(back["payload"]) == {"repo": "o/r"}
+
+    await manager._do_github_release(job, {"repo": "o/r", "tag": "v2.0"}, Path("."))
+    assert len(delivery.texts) == 2
+    detail = delivery.texts[1]
+    assert "v2.0" in detail["text"] and "Release notes here" in detail["text"]
+    detail_rows = detail["keyboard"]["inline_keyboard"]
+    asset_choice = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (detail_rows[0][0]["callback_data"].split(":")[1],)
+    )
+    assert asset_choice["kind"] == "gh_asset"
+    assert json.loads(asset_choice["payload"]) == {"repo": "o/r", "tag": "v2.0", "name": "app.zip"}
+    assert detail_rows[1][0]["callback_data"] == "noop"
+    assert "بزرگ‌تر از سقف" in detail_rows[1][0]["text"]
+    other = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (detail_rows[2][0]["callback_data"].split(":")[1],)
+    )
+    assert other["kind"] == "gh_repo"
+    assert detail_rows[3][0]["url"] == "https://github.com/o/r/releases/tag/v2.0"
+
+    with pytest.raises(ServiceError, match="نسخه موردنظر"):
+        await manager._do_github_release(job, {"repo": "o/r", "tag": "v9.9"}, Path("."))
+    assert limits[:2] == [6, 10]

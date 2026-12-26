@@ -7,11 +7,13 @@ import logging
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from .cache import TTLCache
 from .config import Config
 from .delivery import Delivery, DeliveryError, safe_rmtree
+from .grid import PAGE_SIZE as GRID_PAGE_SIZE
+from .grid import build_video_grid
 from .http import FetchError, SafeFetcher
 from .quota import QuotaError, QuotaService
 from .services.errors import ServiceError
@@ -412,14 +414,73 @@ class JobManager:
             raise ServiceError("این نوع درخواست پشتیبانی نمی‌شود.")
         await handler(job, args, work_dir)
 
+    async def _fetch_thumbnails(self, urls: list[str | None]) -> list[bytes | None]:
+        return list(await asyncio.gather(*(self._thumbnail(url) for url in urls)))
+
     async def _do_youtube_search(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         chat_id = int(job["chat_id"])
-        query = str(args.get("query") or "")
-        limit = max(1, min(12, int(args.get("limit") or await self.db.get_int("search_results", 8))))
-        results = await self.youtube.search_videos(query, limit)
-        await self._send(chat_id, f"🔎 <b>نتایج ویدیو برای «{esc(query, 70)}»</b>\n{len(results)} نتیجه پیدا شد. برای دریافت، کیفیت را انتخاب کنید.")
-        for index, video in enumerate(results, start=1):
-            await self._video_card(job, video, index)
+        query = str(args.get("query") or "").strip()
+        try:
+            page = max(1, int(args.get("page") or 1))
+        except (TypeError, ValueError):
+            page = 1
+        results = await self.youtube.search_videos(query, GRID_PAGE_SIZE * 3)
+        total_pages = max(1, (len(results) + GRID_PAGE_SIZE - 1) // GRID_PAGE_SIZE)
+        if page > total_pages:
+            raise ServiceError("صفحه موردنظر در نتایج این جستجو وجود ندارد.")
+        start = (page - 1) * GRID_PAGE_SIZE
+        items = results[start : start + GRID_PAGE_SIZE]
+        if not items:
+            raise ServiceError("نتیجه‌ای برای این جستجو پیدا نشد.")
+        thumbnails = await self._fetch_thumbnails(
+            [
+                video.get("thumbnail")
+                or (f"https://i.ytimg.com/vi/{video['id']}/hqdefault.jpg" if video.get("id") else None)
+                for video in items
+            ]
+        )
+        image = build_video_grid(items, thumbnails)
+        rows: list[list[dict[str, Any] | None]] = []
+        row: list[dict[str, Any] | None] = []
+        for offset, video in enumerate(items):
+            number = start + offset + 1
+            button = await self._choice(
+                job,
+                "yt_video",
+                {
+                    "url": video["url"],
+                    "title": str(video.get("title") or "بدون عنوان"),
+                    "channel": str(video.get("channel") or "نامشخص"),
+                },
+                f"▶️ {number}",
+                "fmt",
+            )
+            row.append(button)
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        nav: list[dict[str, Any] | None] = []
+        if page > 1:
+            nav.append(
+                await self._choice(job, "yt_search", {"query": query, "page": page - 1}, "◀️ صفحه قبل", "page")
+            )
+        if page < total_pages:
+            nav.append(
+                await self._choice(job, "yt_search", {"query": query, "page": page + 1}, "صفحه بعد ➡️", "page")
+            )
+        if nav:
+            rows.append(nav)
+        caption = (
+            f"🔎 <b>نتایج ویدیو برای «{esc(query, 70)}»</b>\n"
+            f"📄 صفحه {page} از {total_pages} • {len(items)} نتیجه\n"
+            "برای دریافت ویدیو، شماره آن را انتخاب کنید."
+        )
+        await self.delivery.send_photo(chat_id, image, "youtube-results.jpg", caption, ikb(rows))
+
+    async def _do_youtube_search_page(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
+        await self._do_youtube_search(job, args, work_dir)
 
     async def _do_youtube_channel_search(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         chat_id = int(job["chat_id"])
@@ -715,35 +776,69 @@ class JobManager:
     async def _do_github_releases(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         chat_id = int(job["chat_id"])
         repo = str(args.get("repo") or "")
-        max_download = await self.db.get_int("max_download_bytes", 150_000_000)
         releases = await self.github.list_releases(repo, 6)
         if not releases:
             zip_btn = await self._choice(job, "gh_repo", {"repo": repo}, "⬇️ دانلود سورس ZIP", "zip")
             await self._send(chat_id, f"🏷 برای مخزن <b>{esc(repo, 60)}</b> نسخه‌ای ثبت نشده است.", ikb([[zip_btn]]))
             return
-        await self._send(chat_id, f"🏷 <b>نسخه‌های مخزن {esc(repo, 60)}</b>")
+        rows: list[list[dict[str, Any] | None]] = []
         for release in releases:
-            meta = f"🏷 <b>{esc(release['tag'], 50)}</b>"
-            if release.get("name") and release["name"] != release["tag"]:
-                meta += f" — {esc(release['name'], 60)}"
+            label = f"🏷 {release['tag']}"
             if release.get("prerelease"):
-                meta += " <i>(پیش‌انتشار)</i>"
-            meta += f"\n🕓 {format_tehran(release.get('published_at'))}"
-            if release.get("body"):
-                meta += f"\n{esc(release['body'], 180)}"
-            rows: list[list[dict[str, Any] | None]] = []
-            for asset in release["assets"]:
-                if asset["size"] > max_download:
-                    rows.append([{"text": f"🚫 {asset['name'][:42]} — بزرگ‌تر از سقف", "callback_data": "noop"}])
-                    continue
-                btn = await self._choice(
-                    job, "gh_asset", {"repo": repo, "tag": release["tag"], "name": asset["name"]},
-                    f"⬇️ {asset['name']} ({format_bytes(asset['size'])})", "dl",
-                )
-                rows.append([btn])
-            if not release["assets"]:
-                meta += "\n<i>این نسخه فایل پیوست ندارد.</i>"
-            await self._send(chat_id, meta, ikb(rows) if rows else None)
+                label += " (پیش‌انتشار)"
+            label += f" • {len(release['assets'])} فایل"
+            button = await self._choice(job, "gh_release", {"repo": repo, "tag": release["tag"]}, label, "open")
+            rows.append([button])
+        repo_btn = await self._choice(job, "gh_repo", {"repo": repo}, "⬅️ بازگشت به مخزن", "open")
+        rows.append([repo_btn])
+        text = (
+            f"🏷 <b>نسخه‌های مخزن {esc(repo, 60)}</b>\n"
+            f"📄 {len(releases)} نسخه اخیر\n\n"
+            "برای مشاهده فایل‌های هر نسخه، آن را انتخاب کنید."
+        )
+        await self._send(chat_id, text, ikb(rows))
+
+    async def _do_github_release(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
+        chat_id = int(job["chat_id"])
+        repo = str(args.get("repo") or "")
+        tag = str(args.get("tag") or "")
+        max_download = await self.db.get_int("max_download_bytes", 150_000_000)
+        releases = await self.github.list_releases(repo, 10)
+        release = next((item for item in releases if item["tag"] == tag), None)
+        if release is None:
+            raise ServiceError("نسخه موردنظر در این مخزن پیدا نشد.")
+        lines = [f"🏷 <b>{esc(tag, 60)}</b>"]
+        meta = f"📦 {esc(repo, 60)}"
+        if release.get("prerelease"):
+            meta += " • <i>پیش‌انتشار</i>"
+        if release.get("published_at"):
+            meta += f"\n🕓 {format_tehran(release['published_at'])}"
+        if release.get("name") and release["name"] != tag:
+            meta += f"\n{esc(release['name'], 80)}"
+        lines.append(meta)
+        if release.get("body"):
+            lines.extend(["", esc(release["body"], 300)])
+        rows: list[list[dict[str, Any] | None]] = []
+        for asset in release["assets"]:
+            if asset["size"] > max_download:
+                rows.append([{"text": f"🚫 {asset['name'][:42]} — بزرگ‌تر از سقف", "callback_data": "noop"}])
+                continue
+            btn = await self._choice(
+                job,
+                "gh_asset",
+                {"repo": repo, "tag": tag, "name": asset["name"]},
+                f"⬇️ {asset['name']} ({format_bytes(asset['size'])})",
+                "dl",
+            )
+            rows.append([btn])
+        if not release["assets"]:
+            lines.extend(["", "<i>این نسخه فایل پیوست ندارد.</i>"])
+        back = await self._choice(job, "gh_repo", {"repo": repo}, "⬅️ نسخه‌های دیگر", "releases")
+        rows.append([back])
+        page_btn = url_button("🌐 صفحه نسخه در گیت‌هاب", f"https://github.com/{repo}/releases/tag/{quote(tag, safe='')}")
+        if page_btn:
+            rows.append([page_btn])
+        await self._send(chat_id, "\n".join(lines), ikb(rows))
 
     async def _do_github_zip(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         repo = str(args.get("repo") or "")
