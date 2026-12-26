@@ -107,23 +107,23 @@ class BackupManager:
         except BackupError as exc:
             if "404" not in str(exc):
                 raise
-        _, info = await self._api("GET", f"/repos/{repo}")
-        default_branch = ""
-        if isinstance(info, dict):
-            default_branch = str(info.get("default_branch") or "")
-        if not default_branch:
-            raise BackupError("شاخه پیش‌فرض مخزن پشتیبان مشخص نشد.")
-        _, ref = await self._api("GET", f"/repos/{repo}/git/ref/heads/{quote(default_branch, safe='')}")
-        sha = ""
-        if isinstance(ref, dict):
-            sha = str(ref.get("object", {}).get("sha") or ref.get("sha") or "")
-        if not sha:
-            raise BackupError("شناسه شاخه پیش‌فرض مخزن پشتیبان پیدا نشد.")
+        _, tree = await self._api("POST", f"/repos/{repo}/git/trees", body={"tree": []})
+        tree_sha = str(tree.get("sha") or "") if isinstance(tree, dict) else ""
+        if not tree_sha:
+            raise BackupError("ساخت شاخه خالی پشتیبان ناموفق بود.")
+        _, commit = await self._api(
+            "POST",
+            f"/repos/{repo}/git/commits",
+            body={"message": "initialize data-only state backups", "tree": tree_sha, "parents": []},
+        )
+        commit_sha = str(commit.get("sha") or "") if isinstance(commit, dict) else ""
+        if not commit_sha:
+            raise BackupError("ساخت Commit اولیه شاخه پشتیبان ناموفق بود.")
         try:
             await self._api(
                 "POST",
                 f"/repos/{repo}/git/refs",
-                body={"ref": f"refs/heads/{branch}", "sha": sha},
+                body={"ref": f"refs/heads/{branch}", "sha": commit_sha},
             )
         except BackupError as exc:
             if "422" not in str(exc) and "Reference already exists" not in str(exc):

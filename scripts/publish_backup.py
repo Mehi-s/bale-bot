@@ -82,20 +82,26 @@ async def ensure_branch(session: aiohttp.ClientSession, repo: str, token: str, b
     existing = await _api(session, "GET", f"/repos/{repo}/git/ref/heads/{encoded}", token, allow_404=True)
     if isinstance(existing, dict) and existing.get("object", {}).get("sha"):
         return
-    repo_info = await _api(session, "GET", f"/repos/{repo}", token)
-    default_branch = str(repo_info.get("default_branch") or "") if isinstance(repo_info, dict) else ""
-    if not default_branch:
-        raise PublishError("could not resolve repository default branch")
-    ref = await _api(session, "GET", f"/repos/{repo}/git/ref/heads/{quote(default_branch, safe='')}", token)
-    sha = str(ref.get("object", {}).get("sha") or "") if isinstance(ref, dict) else ""
-    if not sha:
-        raise PublishError("could not resolve default branch head")
+    tree = await _api(session, "POST", f"/repos/{repo}/git/trees", token, body={"tree": []})
+    tree_sha = str(tree.get("sha") or "") if isinstance(tree, dict) else ""
+    if not tree_sha:
+        raise PublishError("could not create empty tree for backups branch")
+    commit = await _api(
+        session,
+        "POST",
+        f"/repos/{repo}/git/commits",
+        token,
+        body={"message": "initialize data-only state backups", "tree": tree_sha, "parents": []},
+    )
+    commit_sha = str(commit.get("sha") or "") if isinstance(commit, dict) else ""
+    if not commit_sha:
+        raise PublishError("could not create initial backups commit")
     await _api(
         session,
         "POST",
         f"/repos/{repo}/git/refs",
         token,
-        body={"ref": f"refs/heads/{branch}", "sha": sha},
+        body={"ref": f"refs/heads/{branch}", "sha": commit_sha},
     )
 
 

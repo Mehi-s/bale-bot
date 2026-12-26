@@ -315,8 +315,8 @@ async def test_publish_backup_creates_missing_branch(tmp_path: Path, fernet_key:
     ]
     routes = {
         f"{publish_backup.API_ROOT}/repos/o/r/git/ref/heads/state-backups": FakeResponse(status=404),
-        f"{publish_backup.API_ROOT}/repos/o/r": FakeResponse(data={"default_branch": "main"}),
-        f"{publish_backup.API_ROOT}/repos/o/r/git/ref/heads/main": FakeResponse(data={"object": {"sha": "main-sha"}}),
+        f"{publish_backup.API_ROOT}/repos/o/r/git/trees": FakeResponse(status=201, data={"sha": "empty-tree"}),
+        f"{publish_backup.API_ROOT}/repos/o/r/git/commits": FakeResponse(status=201, data={"sha": "orphan-commit"}),
         f"{publish_backup.API_ROOT}/repos/o/r/git/refs": FakeResponse(status=201, data={}),
         f"{publish_backup.API_ROOT}/repos/o/r/contents/snapshots?ref=state-backups": FakeResponse(data=existing),
     }
@@ -325,9 +325,14 @@ async def test_publish_backup_creates_missing_branch(tmp_path: Path, fernet_key:
         db_path=db_path, key=fernet_key, repo="o/r", token="t", branch="state-backups", session=session
     )
     assert info["pruned"] == 0
+    tree_posts = [req for req in session.requests if req[0] == "POST" and req[1].endswith("/git/trees")]
+    assert len(tree_posts) == 1 and tree_posts[0][2] == {"tree": []}
+    commit_posts = [req for req in session.requests if req[0] == "POST" and req[1].endswith("/git/commits")]
+    assert len(commit_posts) == 1
+    assert commit_posts[0][2]["tree"] == "empty-tree" and commit_posts[0][2]["parents"] == []
     posts = [req for req in session.requests if req[0] == "POST" and req[1].endswith("/git/refs")]
     assert len(posts) == 1 and posts[0][2]["ref"] == "refs/heads/state-backups"
-    assert posts[0][2]["sha"] == "main-sha"
+    assert posts[0][2]["sha"] == "orphan-commit"
 
 
 def test_state_snapshot_script_roundtrip(tmp_path: Path, fernet_key: str) -> None:
