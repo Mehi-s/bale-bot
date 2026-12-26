@@ -1,0 +1,83 @@
+name: Probe YouTube service
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        shell: bash
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+
+      - name: Probe service paths
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python - <<'PY'
+          import asyncio, time
+          from bale_bot.cache import TTLCache
+          from bale_bot.config import Config
+          from bale_bot.http import SafeFetcher
+          from bale_bot.services.youtube import INVIDIOUS_FALLBACK_HOSTS, INVIDIOUS_LIST_URL, YoutubeService
+
+          CFG = Config(bot_token="1:x", owners=frozenset(), state_key="x")
+          URLS = ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+
+          async def main():
+              async with SafeFetcher() as fetcher:
+                  for url in URLS:
+                      svc = YoutubeService(CFG, TTLCache(), fetcher)
+                      t = time.time()
+                      try:
+                          r = await svc.video_formats(url, allowed_qualities=[240, 360, 480, 720], max_duration=7200)
+                          print("direct ok", url[-11:], "t", round(time.time()-t, 1), [o["label"] for o in r["video_options"]], "audio", bool(r.get("audio_option")))
+                      except Exception as e:
+                          print("direct err", url[-11:], "t", round(time.time()-t, 1), type(e).__name__, getattr(e, "code", None), getattr(e, "retryable", None), str(e)[:120])
+
+                  for url in URLS:
+                      svc = YoutubeService(CFG, TTLCache(), fetcher)
+                      async def bot_run(self, args, timeout=60):
+                          return 1, "", "ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication."
+                      svc._run = bot_run.__get__(svc)  # type: ignore[method-assign]
+                      t = time.time()
+                      try:
+                          r = await svc.video_formats(url, allowed_qualities=[240, 360, 480, 720], max_duration=7200)
+                          print("fallback ok", url[-11:], "t", round(time.time()-t, 1), [o["label"] for o in r["video_options"]], "audio", bool(r.get("audio_option")))
+                      except Exception as e:
+                          print("fallback err", url[-11:], "t", round(time.time()-t, 1), type(e).__name__, getattr(e, "code", None), getattr(e, "retryable", None), str(e)[:120])
+
+              async with SafeFetcher() as fetcher:
+                  svc = YoutubeService(CFG, TTLCache(), fetcher)
+                  for host in [*INVIDIOUS_FALLBACK_HOSTS]:
+                      t = time.time()
+                      try:
+                          data = await svc._get_json(f"{host}/api/v1/videos/dQw4w9WgXcQ?local=true", max_bytes=2_000_000, headers={"Accept-Language": "en-US,en;q=0.8"})
+                          print("inv-json", host, "t", round(time.time()-t, 1), "adaptive", len(data.get("adaptiveFormats") or []) if isinstance(data, dict) else type(data).__name__)
+                      except Exception as e:
+                          print("inv-json", host, "t", round(time.time()-t, 1), type(e).__name__, str(e)[:110])
+                  t = time.time()
+                  try:
+                      data = await svc._get_json(INVIDIOUS_LIST_URL, max_bytes=1_000_000)
+                      print("inv-list t", round(time.time()-t, 1), "entries", len(data) if isinstance(data, list) else type(data).__name__)
+                  except Exception as e:
+                      print("inv-list t", round(time.time()-t, 1), type(e).__name__, str(e)[:110])
+
+          asyncio.run(main())
+          PY
