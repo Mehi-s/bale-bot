@@ -248,6 +248,11 @@ def test_youtube_friendly_errors(make_config) -> None:
     assert ffmpeg.retryable is False
     generic = service._friendly_error("something odd")
     assert generic.retryable is True
+    requested = service._friendly_error(
+        "ERROR: [youtube] dQw4w9WgXcQ: Requested format is not available. Use --list-formats"
+    )
+    assert requested.retryable is True
+    assert "در دسترس نیست" not in requested.message
 
 
 # --------------------------------------------------------------------------- youtube channels
@@ -671,8 +676,31 @@ async def test_youtube_client_fallback_recovers_from_bot_check(make_config, monk
     result = await service.video_formats("https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[720], max_duration=600)
     assert result["title"] == "Recovered"
     assert len(calls) == 2
-    assert "youtube:player_client=tv" in calls[0]
-    assert "youtube:player_client=tv_samsung" in calls[1]
+    assert calls[0].count("--extractor-args") == 0
+    assert "youtube:player_client=android_vr" in calls[1]
+
+
+async def test_youtube_client_fallback_recovers_from_requested_format_error(make_config, monkeypatch) -> None:
+    info = {
+        "title": "Recovered Format",
+        "channel": "Ch",
+        "duration": 60,
+        "formats": [{"vcodec": "avc1", "acodec": "mp4a", "height": 720, "ext": "mp4", "filesize": 1_000_000}],
+    }
+    calls: list[list[str]] = []
+
+    async def run(self: YoutubeService, args: list[str], timeout: float = 60) -> tuple[int, str, str]:
+        calls.append(list(args))
+        if len(calls) == 1:
+            return 1, "", "ERROR: [youtube] dQw4w9WgXcQ: Requested format is not available. Use --list-formats"
+        return 0, json.dumps(info), ""
+
+    monkeypatch.setattr(YoutubeService, "_run", run)
+    service = YoutubeService(make_config(), TTLCache(), FakeFetcher())
+    result = await service.video_formats("https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[720], max_duration=600)
+    assert result["title"] == "Recovered Format"
+    assert len(calls) == 2
+    assert "youtube:player_client=android_vr" in calls[1]
 
 
 async def test_youtube_client_fallback_exhausts_and_raises_bot_check(make_config, monkeypatch) -> None:
@@ -688,7 +716,8 @@ async def test_youtube_client_fallback_exhausts_and_raises_bot_check(make_config
         await service.video_formats("https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[720], max_duration=600)
     assert exc.value.code == "bot_check" and exc.value.retryable is True
     assert len(calls) == len(YOUTUBE_CLIENT_ATTEMPTS)
-    assert calls[-1].count("--extractor-args") == 0
+    assert calls[0].count("--extractor-args") == 0
+    assert "youtube:player_client=android_vr" in calls[1]
 
 
 async def test_youtube_client_fallback_stops_on_permanent_error(make_config, tmp_path: Path, monkeypatch) -> None:

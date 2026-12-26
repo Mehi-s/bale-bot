@@ -18,18 +18,18 @@ from .errors import ServiceError
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 YOUTUBE_CLIENT_ATTEMPTS: tuple[str | None, ...] = (
+    None,
+    "android_vr",
+    "android",
     "tv",
     "tv_samsung",
     "tv_downgraded",
     "web_embedded",
-    "android_vr",
     "ios",
     "visionos",
     "ios_producer",
-    "android",
     "mweb",
     "web_safari",
-    None,
 )
 _CLIENT_FAILURE_MARKERS = (
     "sign in to confirm",
@@ -247,6 +247,12 @@ class YoutubeService:
                 retryable=True,
                 code="bot_check",
             )
+        if "requested format is not available" in low or "format is not available" in low:
+            return ServiceError(
+                "دریافت اطلاعات از یوتیوب ناموفق بود. کمی بعد دوباره تلاش کنید.",
+                retryable=True,
+                code="client_format",
+            )
         if "private video" in low:
             return ServiceError("این ویدیو خصوصی است و قابل دریافت نیست.")
         if "video unavailable" in low or "not available" in low or "removed" in low:
@@ -261,7 +267,7 @@ class YoutubeService:
 
     @staticmethod
     def _client_error_retryable(stderr: str, error: ServiceError) -> bool:
-        if error.code == "bot_check":
+        if error.code in {"bot_check", "client_format"}:
             return True
         if error.message.startswith("این ویدیو") or "حق نشر" in error.message or error.code == "ffmpeg":
             return False
