@@ -6,6 +6,7 @@ import re
 import sys
 import tempfile
 import time
+from html import unescape
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urlsplit, urlunsplit
@@ -56,8 +57,14 @@ INVIDIOUS_FALLBACK_HOSTS = (
     "https://invidious.privacyredirect.com",
 )
 INVIDIOUS_AUDIO_LABEL = "صوت (M4A)"
+PIPED_FALLBACK_APIS = (
+    "https://api.piped.private.coffee",
+    "https://pipedapi.reallyaweso.me",
+)
 _INVIDIOUS_INSTANCE_TTL = 900.0
 _INVIDIOUS_LIST_TTL = 3600.0
+_JSON_DECODER = json.JSONDecoder()
+_DIGIT_TRANSLATION = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 
 def _clean(text: Any, limit: int = 120) -> str:
@@ -76,6 +83,80 @@ def _text_value(node: Any) -> str:
         return "".join(str(run.get("text") or "") for run in runs if isinstance(run, dict))
     content = node.get("content")
     return content if isinstance(content, str) else ""
+
+
+def _extract_json_object(html: str, name: str) -> dict[str, Any] | None:
+    start = 0
+    while True:
+        index = html.find(name, start)
+        if index < 0:
+            return None
+        cursor = index + len(name)
+        start = cursor
+        equals = html.find("=", cursor)
+        if equals < 0 or equals - cursor > 16:
+            continue
+        brace = equals + 1
+        while brace < len(html) and html[brace] in " \t\r\n":
+            brace += 1
+        if brace >= len(html) or html[brace] != "{":
+            continue
+        try:
+            data, _ = _JSON_DECODER.raw_decode(html, brace)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+
+
+def _parse_clock(value: Any) -> int | None:
+    text = str(value or "").translate(_DIGIT_TRANSLATION).strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    if not all(part.strip().isdigit() for part in parts):
+        return None
+    total = 0
+    for part in parts:
+        total = total * 60 + int(part)
+    return total
+
+
+def _parse_views(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value)
+    text = str(value or "").translate(_DIGIT_TRANSLATION).replace(",", "").replace("٬", "").strip()
+    if not text:
+        return None
+    if "no view" in text.lower():
+        return 0
+    match = re.search(r"(\d+(?:\.\d+)?)\s*([KMB]?)", text, re.IGNORECASE)
+    if not match:
+        return None
+    number = float(match.group(1))
+    scale = {"": 1, "K": 1_000, "M": 1_000_000, "B": 1_000_000_000}[match.group(2).upper()]
+    return int(number * scale)
+
+
+def _video_item(
+    video_id: str,
+    *,
+    title: Any,
+    channel: Any,
+    duration: Any,
+    views: Any,
+    thumbnail: Any = "",
+) -> dict[str, Any]:
+    duration_value = duration if isinstance(duration, (int, float)) else _parse_clock(duration)
+    return {
+        "id": video_id,
+        "title": _clean(title or "بدون عنوان", 100),
+        "url": f"https://www.youtube.com/watch?v={video_id}",
+        "channel": _clean(channel or "", 60),
+        "duration": duration_value,
+        "views": _parse_views(views),
+        "thumbnail": str(thumbnail or "") or f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg",
+    }
 
 
 def parse_video_id(value: str) -> str | None:
@@ -309,6 +390,326 @@ class YoutubeService:
             return await self.fetcher.fetch_json(url, max_bytes=max_bytes, headers=headers)
         async with SafeFetcher(timeout=15) as fetcher:
             return await fetcher.fetch_json(url, max_bytes=max_bytes, headers=headers)
+
+    async def _fetch_html(self, url: str, *, max_bytes: int = 4_000_000) -> str | None:
+        fetcher = self.fetcher
+        own = fetcher is None
+        if own:
+            fetcher = SafeFetcher(timeout=20)
+            await fetcher.__aenter__()
+        try:
+            assert fetcher is not None
+            _, status, _, body = await asyncio.wait_for(
+                fetcher.fetch_bytes(
+                    url, max_bytes=max_bytes, headers={"Accept-Language": "en-US,en;q=0.8"}
+                ),
+                timeout=20,
+            )
+        except (FetchError, TimeoutError, OSError):
+            return None
+        finally:
+            if own and fetcher is not None:
+                await fetcher.close()
+        if status != 200:
+            return None
+        return body.decode("utf-8", errors="replace")
+
+    async def _https_json(self, url: str, *, max_bytes: int = 3_000_000) -> Any:
+        return await asyncio.wait_for(
+            self._get_json(url, max_bytes=max_bytes, headers={"Accept-Language": "en-US,en;q=0.8"}),
+            timeout=10,
+        )
+
+    async def _html_search_videos(self, text: str, limit: int) -> list[dict[str, Any]] | None:
+        html = await self._fetch_html(
+            "https://www.youtube.com/results?search_query=" + quote_plus(text), max_bytes=4_000_000
+        )
+        if not html:
+            return None
+        data = _extract_json_object(html, "ytInitialData")
+        if data is None:
+            return None
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def walk(node: Any) -> None:
+            if len(results) >= limit:
+                return
+            if isinstance(node, dict):
+                renderer = node.get("videoRenderer")
+                if isinstance(renderer, dict):
+                    video_id = str(renderer.get("videoId") or "")
+                    if VIDEO_ID_RE.match(video_id) and video_id not in seen:
+                        seen.add(video_id)
+                        results.append(
+                            _video_item(
+                                video_id,
+                                title=_text_value(renderer.get("title")),
+                                channel=_text_value(
+                                    renderer.get("ownerText")
+                                    or renderer.get("longBylineText")
+                                    or renderer.get("shortBylineText")
+                                ),
+                                duration=_text_value(renderer.get("lengthText")),
+                                views=_text_value(renderer.get("viewCountText")),
+                            )
+                        )
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        walk(data)
+        return results
+
+    async def _piped_search(self, text: str, limit: int) -> list[dict[str, Any]] | None:
+        for api in PIPED_FALLBACK_APIS:
+            try:
+                data = await self._https_json(f"{api}/search?q={quote_plus(text)}&filter=videos")
+            except (FetchError, TimeoutError, OSError, ValueError):
+                continue
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                continue
+            results: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for item in data["items"]:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") not in (None, "stream"):
+                    continue
+                raw_url = str(item.get("url") or "")
+                if raw_url.startswith("/"):
+                    raw_url = "https://www.youtube.com" + raw_url
+                video_id = parse_video_id(raw_url)
+                if not video_id or video_id in seen:
+                    continue
+                seen.add(video_id)
+                results.append(
+                    _video_item(
+                        video_id,
+                        title=item.get("title"),
+                        channel=item.get("uploaderName"),
+                        duration=item.get("duration"),
+                        views=item.get("views"),
+                        thumbnail=item.get("thumbnail"),
+                    )
+                )
+                if len(results) >= limit:
+                    break
+            return results
+        return None
+
+    async def _invidious_search(self, text: str, limit: int) -> list[dict[str, Any]] | None:
+        hosts = await self._invidious_candidates()
+        attempted: set[str] = set()
+        for host in hosts:
+            attempted.add(host)
+            results = await self._invidious_search_host(host, text, limit)
+            if results is not None:
+                return results
+        try:
+            dynamic = await self._invidious_dynamic_hosts()
+        except (FetchError, TimeoutError, OSError, ValueError):
+            dynamic = []
+        for host in dynamic:
+            if host in attempted:
+                continue
+            results = await self._invidious_search_host(host, text, limit)
+            if results is not None:
+                return results
+        return None
+
+    async def _invidious_search_host(
+        self, host: str, text: str, limit: int
+    ) -> list[dict[str, Any]] | None:
+        url = f"{host}/api/v1/search?q={quote_plus(text)}&type=video&sort_by=relevance"
+        try:
+            data = await self._https_json(url, max_bytes=2_000_000)
+        except (FetchError, TimeoutError, OSError, ValueError):
+            return None
+        if not isinstance(data, list):
+            return None
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            video_id = str(item.get("videoId") or "")
+            if not VIDEO_ID_RE.match(video_id) or video_id in seen:
+                continue
+            seen.add(video_id)
+            results.append(
+                _video_item(
+                    video_id,
+                    title=item.get("title"),
+                    channel=item.get("author"),
+                    duration=item.get("lengthSeconds"),
+                    views=item.get("viewCount"),
+                )
+            )
+            if len(results) >= limit:
+                break
+        self._invidious_host = host
+        self._invidious_host_at = time.monotonic()
+        return results
+
+    async def _search_videos_fallback(self, text: str, limit: int) -> list[dict[str, Any]] | None:
+        html_results = await self._html_search_videos(text, limit)
+        if html_results is not None:
+            return html_results
+        piped_results = await self._piped_search(text, limit)
+        if piped_results is not None:
+            return piped_results
+        return await self._invidious_search(text, limit)
+
+    async def _html_channel_recent(self, url: str, limit: int) -> dict[str, Any] | None:
+        html = await self._fetch_html(url, max_bytes=4_000_000)
+        if not html:
+            return None
+        data = _extract_json_object(html, "ytInitialData")
+        if data is None:
+            return None
+        name = ""
+        metadata = data.get("metadata")
+        if isinstance(metadata, dict):
+            renderer = metadata.get("channelMetadataRenderer")
+            if isinstance(renderer, dict):
+                name = _clean(renderer.get("title") or "", 80)
+        if not name:
+            match = re.search(
+                r"""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)""",
+                html,
+                re.IGNORECASE,
+            ) or re.search(
+                r"""<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']""",
+                html,
+                re.IGNORECASE,
+            )
+            if match:
+                name = _clean(unescape(match.group(1)), 80)
+        videos: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def walk(node: Any) -> None:
+            if len(videos) >= limit:
+                return
+            if isinstance(node, dict):
+                renderer = node.get("videoRenderer") or node.get("gridVideoRenderer")
+                if isinstance(renderer, dict):
+                    video_id = str(renderer.get("videoId") or "")
+                    if VIDEO_ID_RE.match(video_id) and video_id not in seen:
+                        seen.add(video_id)
+                        duration_text = _text_value(renderer.get("lengthText"))
+                        if not duration_text:
+                            for overlay in renderer.get("thumbnailOverlays") or []:
+                                if not isinstance(overlay, dict):
+                                    continue
+                                status = overlay.get("thumbnailOverlayTimeStatusRenderer")
+                                if isinstance(status, dict):
+                                    duration_text = _text_value(status.get("text"))
+                                    if duration_text:
+                                        break
+                        videos.append(
+                            _video_item(
+                                video_id,
+                                title=_text_value(renderer.get("title")),
+                                channel=name,
+                                duration=duration_text,
+                                views=_text_value(renderer.get("viewCountText")),
+                            )
+                        )
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        walk(data)
+        return {"channel": name or "کانال", "url": url, "videos": videos}
+
+    async def _piped_video(self, video_id: str) -> dict[str, Any] | None:
+        for api in PIPED_FALLBACK_APIS:
+            try:
+                data = await self._https_json(f"{api}/streams/{video_id}", max_bytes=3_000_000)
+            except (FetchError, TimeoutError, OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if data.get("videoStreams") or data.get("audioStreams"):
+                return data
+        return None
+
+    @staticmethod
+    def _piped_to_invidious(video_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        adaptive: list[dict[str, Any]] = []
+        progressive: list[dict[str, Any]] = []
+
+        def format_entry(stream: dict[str, Any], fallback_kind: str) -> dict[str, Any]:
+            mime = str(stream.get("mimeType") or "").split(";")[0].strip().lower()
+            fmt = str(stream.get("format") or "").upper()
+            if not mime:
+                if fmt in {"MP4", "MPEG_4"}:
+                    mime = "video/mp4" if fallback_kind == "video" else "audio/mp4"
+                elif fmt == "WEBM":
+                    mime = "video/webm" if fallback_kind == "video" else "audio/webm"
+                elif fmt == "M4A":
+                    mime = "audio/mp4"
+                else:
+                    mime = "video/mp4" if fallback_kind == "video" else "audio/mp4"
+            quality = str(stream.get("quality") or "").strip()
+            height = 0
+            try:
+                height = int(stream.get("height") or 0)
+            except (TypeError, ValueError):
+                height = 0
+            label = quality if re.fullmatch(r"\d+p", quality) else ""
+            if not label and height > 0:
+                label = f"{height}p"
+            clen = 0
+            try:
+                clen = int(stream.get("contentLength") or 0)
+            except (TypeError, ValueError):
+                clen = 0
+            entry: dict[str, Any] = {
+                "type": mime,
+                "url": str(stream.get("url") or ""),
+                "bitrate": stream.get("bitrate") or 0,
+                "qualityLabel": label,
+                "container": fmt.lower(),
+            }
+            if clen > 0:
+                entry["clen"] = clen
+            if height > 0:
+                entry["height"] = height
+            return entry
+
+        for stream in data.get("videoStreams") or []:
+            if not isinstance(stream, dict) or not stream.get("url"):
+                continue
+            entry = format_entry(stream, "video")
+            if not _invidious_mime(entry).startswith("video/") or not _invidious_height(entry):
+                continue
+            if stream.get("videoOnly"):
+                adaptive.append(entry)
+            else:
+                progressive.append(entry)
+        for stream in data.get("audioStreams") or []:
+            if not isinstance(stream, dict) or not stream.get("url"):
+                continue
+            entry = format_entry(stream, "audio")
+            if _invidious_mime(entry).startswith("audio/"):
+                adaptive.append(entry)
+        return {
+            "videoId": video_id,
+            "title": _clean(data.get("title") or "ویدیو", 100),
+            "author": _clean(data.get("uploader") or "", 60),
+            "lengthSeconds": data.get("duration") or 0,
+            "adaptiveFormats": adaptive,
+            "formatStreams": progressive,
+            "liveNow": bool(data.get("livestream")),
+            "isUpcoming": False,
+        }
 
     async def _fetch_stream(self, url: str, dest: Path, *, max_bytes: int, timeout: float = 600) -> None:
         if self.fetcher is not None:
@@ -652,7 +1053,34 @@ class YoutubeService:
         if audio:
             chosen = self._invidious_audio(data)
             if chosen is None:
-                raise ServiceError("صوت این ویدیو پیدا نشد.")
+                muxed_videos = [
+                    fmt
+                    for fmt in data.get("formatStreams") or []
+                    if isinstance(fmt, dict)
+                    and fmt.get("url")
+                    and _invidious_mime(fmt).startswith("video/")
+                ]
+                if not muxed_videos:
+                    raise ServiceError("صوت این ویدیو پیدا نشد.")
+                source = max(
+                    muxed_videos, key=lambda fmt: (_invidious_height(fmt), _invidious_bitrate(fmt))
+                )
+                estimate = _invidious_size(source, duration)
+                if estimate is not None and estimate > max_bytes:
+                    raise ServiceError(
+                        "حجم فایل دانلودشده از سقف مجاز دانلود بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+                    )
+                ext = "mp4" if _invidious_mime(source) == "video/mp4" else "webm"
+                temp = dest_dir / f"{video_id}.source.{ext}"
+                final = dest_dir / f"{video_id}.m4a"
+                try:
+                    await self._download_invidious_stream(str(source["url"]), temp, max_bytes)
+                    await self._run_ffmpeg(
+                        ["-i", str(temp), "-vn", "-c:a", "aac", "-b:a", "128k", str(final)]
+                    )
+                finally:
+                    temp.unlink(missing_ok=True)
+                return self._invidious_result(final, video_id, "audio", max_bytes)
             estimate = _invidious_size(chosen, duration)
             if estimate is not None and estimate > max_bytes:
                 raise ServiceError(
@@ -786,7 +1214,17 @@ class YoutubeService:
                 str(limit),
                 f"ytsearch{limit}:{text}",
             ]
-            code, stdout, stderr = await self._run(args, timeout=45)
+            try:
+                code, stdout, stderr = await self._run_with_clients(args, timeout=45)
+            except ServiceError as exc:
+                if not exc.retryable:
+                    raise
+                fallback = await self._search_videos_fallback(text, limit)
+                if fallback is None:
+                    raise
+                if not fallback:
+                    raise ServiceError("نتیجه‌ای برای این جستجو پیدا نشد.") from exc
+                return fallback
             if code != 0:
                 raise self._friendly_error(stderr)
             try:
@@ -916,7 +1354,17 @@ class YoutubeService:
                 str(limit),
                 url,
             ]
-            code, stdout, stderr = await self._run(args, timeout=60)
+            try:
+                code, stdout, stderr = await self._run_with_clients(args, timeout=60)
+            except ServiceError as exc:
+                if not exc.retryable:
+                    raise
+                fallback = await self._html_channel_recent(url, limit)
+                if fallback is None:
+                    raise
+                if not fallback["videos"]:
+                    raise ServiceError("ویدیوی تازه‌ای در این کانال پیدا نشد یا کانال خصوصی است.") from exc
+                return fallback
             if code != 0:
                 raise self._friendly_error(stderr)
             try:
@@ -968,15 +1416,19 @@ class YoutubeService:
             except ServiceError as exc:
                 if not exc.retryable:
                     raise
+                data: dict[str, Any] | None = None
                 try:
                     _, data = await self._invidious_video(video_id)
-                    return self._invidious_info(
-                        video_id, data, allowed_qualities=allowed_qualities, max_duration=max_duration
-                    )
                 except ServiceError as fallback:
-                    if fallback.code == "invidious_unavailable":
+                    if fallback.code != "invidious_unavailable":
+                        raise
+                    piped = await self._piped_video(video_id)
+                    if piped is None:
                         raise exc from fallback
-                    raise
+                    data = self._piped_to_invidious(video_id, piped)
+                return self._invidious_info(
+                    video_id, data, allowed_qualities=allowed_qualities, max_duration=max_duration
+                )
             if info.get("is_live") or info.get("live_status") in {"is_live", "is_upcoming"}:
                 raise ServiceError("ویدیوهای زنده و پخش‌های زمان‌بندی‌شده پشتیبانی نمی‌شوند.")
             duration = info.get("duration")
@@ -1094,6 +1546,22 @@ class YoutubeService:
                     video_id, dest_dir, height=height, audio=audio, max_bytes=max_bytes
                 )
             except ServiceError as fallback:
+                if fallback.code not in {"invidious_unavailable", "invidious_stream"}:
+                    raise
+                piped = await self._piped_video(video_id)
+                if piped is not None:
+                    try:
+                        return await self._invidious_download_once(
+                            self._piped_to_invidious(video_id, piped),
+                            video_id,
+                            dest_dir,
+                            height=height,
+                            audio=audio,
+                            max_bytes=max_bytes,
+                        )
+                    except ServiceError as piped_error:
+                        if piped_error.code != "invidious_stream":
+                            raise
                 if fallback.code == "invidious_unavailable":
                     raise exc from fallback
                 raise

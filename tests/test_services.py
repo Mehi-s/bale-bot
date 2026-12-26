@@ -17,6 +17,7 @@ from bale_bot.services.youtube import (
     INVIDIOUS_AUDIO_LABEL,
     INVIDIOUS_FALLBACK_HOSTS,
     INVIDIOUS_LIST_URL,
+    PIPED_FALLBACK_APIS,
     YOUTUBE_CLIENT_ATTEMPTS,
     YoutubeService,
     make_temp_dir,
@@ -218,13 +219,35 @@ async def test_youtube_search_videos_parses_cache_and_errors(make_config, monkey
         await service.search_videos(" a ")
 
 
+def _configure_failing_fallbacks(
+    fetcher: FakeFetcher, *, html_pattern: str | None = None
+) -> None:
+    if html_pattern:
+        fetcher.add(html_pattern, "unavailable", status=503)
+    for api in PIPED_FALLBACK_APIS:
+        fetcher.add(f"{api}/*", "unavailable", status=502)
+    fetcher.add(INVIDIOUS_LIST_URL, *_json_route([]))
+    for host in INVIDIOUS_FALLBACK_HOSTS:
+        fetcher.add(f"{host}/*", "unavailable", status=502)
+
+
+def _search_html(videos: list[dict[str, Any]]) -> str:
+    data = {"contents": [{"videoRenderer": item} for item in videos]}
+    return "<html><script>var ytInitialData = " + json.dumps(data, ensure_ascii=False) + ";</script></html>"
+
+
 async def test_youtube_search_videos_error_cases(make_config, monkeypatch) -> None:
     patch_runner(monkeypatch, (1, "", "ERROR: Sign in to confirm you're not a bot"))
-    service = YoutubeService(make_config(), TTLCache(), FakeFetcher())
+    fetcher = FakeFetcher()
+    _configure_failing_fallbacks(
+        fetcher, html_pattern="https://www.youtube.com/results?search_query=query*"
+    )
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
     with pytest.raises(ServiceError) as exc:
         await service.search_videos("query")
     assert exc.value.code == "bot_check"
     assert exc.value.retryable is True
+    assert any("search_query=query" in call["url"] for call in fetcher.calls)
 
     patch_runner(monkeypatch, (0, "{not json", ""))
     with pytest.raises(ServiceError, match="قابل خواندن نبود"):
@@ -233,6 +256,80 @@ async def test_youtube_search_videos_error_cases(make_config, monkeypatch) -> No
     patch_runner(monkeypatch, (0, json.dumps({"entries": [{"id": "bad"}]}), ""))
     with pytest.raises(ServiceError, match="نتیجه‌ای برای این جستجو پیدا نشد"):
         await YoutubeService(make_config(), TTLCache(), FakeFetcher()).search_videos("query")
+
+
+async def test_youtube_search_videos_falls_back_to_html_on_bot_check(make_config, monkeypatch) -> None:
+    fetcher = FakeFetcher()
+    fetcher.add(
+        "https://www.youtube.com/results?search_query=hello+world*",
+        _search_html(
+            [
+                {
+                    "videoId": "OeBkm37F2uI",
+                    "title": {"runs": [{"text": "  ویدیوی   نمونه "}]},
+                    "ownerText": {"runs": [{"text": " Kouman "}]},
+                    "lengthText": {"simpleText": "34:48"},
+                    "viewCountText": {"simpleText": "930,507 views"},
+                },
+                {
+                    "videoId": "fJKI-A2xMH0",
+                    "title": {"simpleText": "Second"},
+                    "longBylineText": {"runs": [{"text": "Chan 2"}]},
+                    "lengthText": {"simpleText": "1:02:03"},
+                    "viewCountText": {"simpleText": "No views"},
+                },
+            ]
+        ),
+    )
+    patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    results = await service.search_videos("hello world", limit=2)
+    assert len(results) == 2
+    first = results[0]
+    assert first["id"] == "OeBkm37F2uI"
+    assert first["title"] == "ویدیوی نمونه"
+    assert first["channel"] == "Kouman"
+    assert first["url"] == "https://www.youtube.com/watch?v=OeBkm37F2uI"
+    assert first["duration"] == 34 * 60 + 48
+    assert first["views"] == 930_507
+    assert first["thumbnail"] == "https://i.ytimg.com/vi/OeBkm37F2uI/mqdefault.jpg"
+    second = results[1]
+    assert second["duration"] == 3600 + 2 * 60 + 3
+    assert second["views"] == 0
+    assert second["channel"] == "Chan 2"
+
+
+async def test_youtube_search_videos_falls_back_to_piped_on_bot_check(make_config, monkeypatch) -> None:
+    fetcher = FakeFetcher()
+    fetcher.add("https://www.youtube.com/results?search_query=piped*", "unavailable", status=503)
+    fetcher.add(
+        f"{PIPED_FALLBACK_APIS[0]}/search?*",
+        *_json_route(
+            {
+                "items": [
+                    {
+                        "type": "stream",
+                        "url": "/watch?v=abc12345678",
+                        "title": " Piped Video ",
+                        "uploaderName": "Piped Chan",
+                        "duration": "95",
+                        "views": "1.2K views",
+                        "thumbnail": "",
+                    },
+                    {"type": "channel", "url": "/channel/UC1", "title": "skip"},
+                ]
+            }
+        ),
+    )
+    patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    results = await service.search_videos("piped", limit=5)
+    assert len(results) == 1
+    assert results[0]["id"] == "abc12345678"
+    assert results[0]["title"] == "Piped Video"
+    assert results[0]["channel"] == "Piped Chan"
+    assert results[0]["duration"] == 95
+    assert results[0]["views"] == 1200
 
 
 def test_youtube_friendly_errors(make_config) -> None:
@@ -361,6 +458,43 @@ async def test_youtube_channel_recent_and_errors(make_config, monkeypatch) -> No
     patch_runner(monkeypatch, (0, "oops", ""))
     with pytest.raises(ServiceError, match="قابل خواندن نبود"):
         await YoutubeService(make_config(), TTLCache(), FakeFetcher()).channel_recent("@weird")
+
+
+async def test_youtube_channel_recent_falls_back_to_html_on_bot_check(make_config, monkeypatch) -> None:
+    fetcher = FakeFetcher()
+    data = {
+        "metadata": {"channelMetadataRenderer": {"title": " My Channel "}},
+        "contents": [
+            {
+                "richItemRenderer": {
+                    "content": {
+                        "videoRenderer": {
+                            "videoId": "vid12345678",
+                            "title": {"runs": [{"text": " First video "}]},
+                            "viewCountText": {"simpleText": "1.2K views"},
+                            "thumbnailOverlays": [
+                                {"thumbnailOverlayTimeStatusRenderer": {"text": {"simpleText": "12:30"}}}
+                            ],
+                        }
+                    }
+                }
+            }
+        ],
+    }
+    html = "<html><script>var ytInitialData = " + json.dumps(data, ensure_ascii=False) + ";</script></html>"
+    fetcher.add("https://www.youtube.com/@mychan/videos", html)
+    patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    result = await service.channel_recent("@mychan", limit=5)
+    assert result["channel"] == "My Channel"
+    assert result["url"] == "https://www.youtube.com/@mychan/videos"
+    assert len(result["videos"]) == 1
+    video = result["videos"][0]
+    assert video["id"] == "vid12345678"
+    assert video["title"] == "First video"
+    assert video["channel"] == "My Channel"
+    assert video["duration"] == 750
+    assert video["views"] == 1200
 
 
 # --------------------------------------------------------------------------- youtube formats
@@ -497,17 +631,102 @@ async def test_youtube_video_formats_falls_back_to_invidious_on_bot_check(make_c
     )
 
 
+def _piped_stream_payload(*, with_audio: bool = True) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "title": " Piped   Title ",
+        "uploader": " Piped Chan ",
+        "duration": 100,
+        "livestream": False,
+        "videoStreams": [
+            {
+                "url": "https://proxy.piped.example/videoplayback/muxed-360",
+                "format": "MPEG_4",
+                "quality": "360p",
+                "mimeType": "video/mp4",
+                "videoOnly": False,
+                "bitrate": 0,
+                "height": 0,
+                "contentLength": "5000000",
+            },
+            {
+                "url": "https://proxy.piped.example/videoplayback/video-720",
+                "format": "MP4",
+                "quality": "720p",
+                "mimeType": "video/mp4",
+                "videoOnly": True,
+                "bitrate": "800000",
+                "height": 720,
+                "contentLength": "10000000",
+            },
+            {
+                "url": "https://proxy.piped.example/videoplayback/lbry",
+                "format": "MP4",
+                "quality": "LBRY",
+                "mimeType": "video/mp4",
+                "videoOnly": False,
+                "bitrate": 0,
+                "height": 0,
+                "contentLength": -1,
+            },
+        ],
+    }
+    if with_audio:
+        payload["audioStreams"] = [
+            {
+                "url": "https://proxy.piped.example/videoplayback/m4a-128",
+                "format": "M4A",
+                "quality": "128 kbps",
+                "mimeType": "audio/mp4",
+                "bitrate": 128000,
+                "contentLength": "1600000",
+            }
+        ]
+    return payload
+
+
+async def test_youtube_video_formats_falls_back_to_piped_when_invidious_unavailable(
+    make_config, monkeypatch
+) -> None:
+    fetcher = FakeFetcher()
+    fetcher.add(INVIDIOUS_LIST_URL, *_json_route([]))
+    for host in INVIDIOUS_FALLBACK_HOSTS:
+        fetcher.add(f"{host}/api/v1/videos/dQw4w9WgXcQ?local=true", "{}", status=502)
+    fetcher.add(
+        f"{PIPED_FALLBACK_APIS[0]}/streams/dQw4w9WgXcQ", *_json_route(_piped_stream_payload())
+    )
+    patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    result = await service.video_formats(
+        "https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[360, 480, 720], max_duration=600
+    )
+    assert result["title"] == "Piped Title"
+    assert result["channel"] == "Piped Chan"
+    assert result["duration"] == 100
+    options = {item["height"]: item for item in result["video_options"]}
+    assert sorted(options) == [360, 720]
+    assert options[360]["estimate_bytes"] == 5_000_000
+    assert options[720]["estimate_bytes"] == 11_600_000
+    assert result["audio_option"] == {
+        "label": INVIDIOUS_AUDIO_LABEL,
+        "estimate_bytes": 1_600_000,
+        "ext": "m4a",
+    }
+
+
 async def test_youtube_video_formats_keeps_bot_check_when_invidious_unavailable(make_config, monkeypatch) -> None:
     fetcher = FakeFetcher()
     fetcher.add(INVIDIOUS_LIST_URL, *_json_route([]))
     for host in INVIDIOUS_FALLBACK_HOSTS:
         fetcher.add(f"{host}/api/v1/videos/dQw4w9WgXcQ?local=true", "{}", status=502)
+    for api in PIPED_FALLBACK_APIS:
+        fetcher.add(f"{api}/streams/dQw4w9WgXcQ", "{}", status=502)
     patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
     service = YoutubeService(make_config(), TTLCache(), fetcher)
     with pytest.raises(ServiceError, match="بررسی ربات") as exc:
         await service.video_formats("https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[720], max_duration=600)
     assert exc.value.code == "bot_check" and exc.value.retryable is True
     assert len(fetcher.calls) >= len(INVIDIOUS_FALLBACK_HOSTS)
+    assert any(call["url"].startswith(PIPED_FALLBACK_APIS[0] + "/streams/") for call in fetcher.calls)
 
 
 async def test_youtube_download_falls_back_to_invidious_streams(make_config, tmp_path: Path, monkeypatch) -> None:
@@ -545,6 +764,72 @@ async def test_youtube_download_falls_back_to_invidious_streams(make_config, tmp
         "https://yt.chocolatemoo53.com/videoplayback/m4a-128",
     ]
     assert all(call["timeout"] == 600 for call in fetcher.download_calls)
+
+
+async def test_youtube_download_falls_back_to_piped_streams(make_config, tmp_path: Path, monkeypatch) -> None:
+    fetcher = FakeFetcher()
+    fetcher.add(INVIDIOUS_LIST_URL, *_json_route([]))
+    for host in INVIDIOUS_FALLBACK_HOSTS:
+        fetcher.add(f"{host}/api/v1/videos/dQw4w9WgXcQ?local=true", "{}", status=502)
+    fetcher.add(
+        f"{PIPED_FALLBACK_APIS[0]}/streams/dQw4w9WgXcQ", *_json_route(_piped_stream_payload())
+    )
+    fetcher.downloads["https://proxy.piped.example/videoplayback/video-720"] = b"VIDEO" * 1000
+    fetcher.downloads["https://proxy.piped.example/videoplayback/m4a-128"] = b"AUDIO" * 500
+    patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+    ffmpeg_calls: list[list[str]] = []
+
+    async def fake_ffmpeg(self: YoutubeService, args: list[str], timeout: float = 240) -> None:
+        ffmpeg_calls.append(list(args))
+        Path(args[-1]).write_bytes(Path(args[1]).read_bytes() + Path(args[3]).read_bytes())
+
+    monkeypatch.setattr(YoutubeService, "_run_ffmpeg", fake_ffmpeg)
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    work = tmp_path / "piped-video"
+    result = await service.download(
+        "https://youtu.be/dQw4w9WgXcQ", work, height=720, audio=False, max_bytes=20_000_000
+    )
+    assert result["kind"] == "video" and result["ext"] == "mp4"
+    assert result["path"] == work / "dQw4w9WgXcQ.mp4"
+    assert result["size"] == 7500
+    assert len(ffmpeg_calls) == 1
+    assert [call["url"] for call in fetcher.download_calls] == [
+        "https://proxy.piped.example/videoplayback/video-720",
+        "https://proxy.piped.example/videoplayback/m4a-128",
+    ]
+
+
+async def test_youtube_download_piped_audio_extracted_from_muxed_stream(
+    make_config, tmp_path: Path, monkeypatch
+) -> None:
+    fetcher = FakeFetcher()
+    fetcher.add(INVIDIOUS_LIST_URL, *_json_route([]))
+    for host in INVIDIOUS_FALLBACK_HOSTS:
+        fetcher.add(f"{host}/api/v1/videos/dQw4w9WgXcQ?local=true", "{}", status=502)
+    fetcher.add(
+        f"{PIPED_FALLBACK_APIS[0]}/streams/dQw4w9WgXcQ",
+        *_json_route(_piped_stream_payload(with_audio=False)),
+    )
+    fetcher.downloads["https://proxy.piped.example/videoplayback/muxed-360"] = b"MUXED" * 100
+    patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+    ffmpeg_calls: list[list[str]] = []
+
+    async def fake_ffmpeg(self: YoutubeService, args: list[str], timeout: float = 240) -> None:
+        ffmpeg_calls.append(list(args))
+        Path(args[-1]).write_bytes(b"EXTRACTED")
+
+    monkeypatch.setattr(YoutubeService, "_run_ffmpeg", fake_ffmpeg)
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    work = tmp_path / "piped-audio"
+    result = await service.download(
+        "https://youtu.be/dQw4w9WgXcQ", work, audio=True, max_bytes=20_000_000
+    )
+    assert result["kind"] == "audio" and result["ext"] == "m4a"
+    assert result["path"] == work / "dQw4w9WgXcQ.m4a"
+    assert result["size"] == 9
+    assert len(ffmpeg_calls) == 1
+    assert "-vn" in ffmpeg_calls[0]
+    assert [path.name for path in work.iterdir()] == ["dQw4w9WgXcQ.m4a"]
 
 
 async def test_youtube_download_invidious_audio_direct_m4a(make_config, tmp_path: Path, monkeypatch) -> None:
@@ -711,7 +996,9 @@ async def test_youtube_client_fallback_exhausts_and_raises_bot_check(make_config
         return 1, "", "ERROR: Sign in to confirm you're not a bot"
 
     monkeypatch.setattr(YoutubeService, "_run", run)
-    service = YoutubeService(make_config(), TTLCache(), FakeFetcher())
+    fetcher = FakeFetcher()
+    _configure_failing_fallbacks(fetcher)
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
     with pytest.raises(ServiceError, match="بررسی ربات") as exc:
         await service.video_formats("https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[720], max_duration=600)
     assert exc.value.code == "bot_check" and exc.value.retryable is True
