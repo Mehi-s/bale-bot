@@ -32,95 +32,65 @@ jobs:
         run: |
           python - <<'PY'
           import asyncio, json, re, time
-          from urllib.parse import quote_plus, urlsplit
+          from urllib.parse import urlsplit
           from bale_bot.http import SafeFetcher
 
           def extract_json(html, name):
-              idx = html.find(name)
-              if idx < 0:
-                  return None
-              print("snippet", name, repr(html[max(0, idx-30):idx+60]))
-              eq = html.find("=", idx + len(name))
-              if eq < 0:
-                  return None
-              start = html.find("{", eq)
-              if start < 0:
-                  return None
-              depth = 0
-              in_str = False
-              esc = False
-              for pos in range(start, len(html)):
-                  ch = html[pos]
-                  if in_str:
-                      if esc:
-                          esc = False
-                      elif ch == "\\":
-                          esc = True
-                      elif ch == '"':
-                          in_str = False
+              for m in re.finditer(re.escape(name), html):
+                  idx = m.start() + len(name)
+                  eq = html.find("=", idx)
+                  if eq < 0 or eq - idx > 20:
                       continue
-                  if ch == '"':
-                      in_str = True
-                  elif ch == "{":
-                      depth += 1
-                  elif ch == "}":
-                      depth -= 1
-                      if depth == 0:
-                          try:
-                              return json.loads(html[start:pos+1])
-                          except Exception as e:
-                              print("jsonfail", name, str(e)[:60], "len", pos-start)
-                              return None
+                  start = html.find("{", eq)
+                  if start < 0 or start - eq > 10:
+                      continue
+                  depth = 0; in_str = False; esc = False
+                  for pos in range(start, len(html)):
+                      ch = html[pos]
+                      if in_str:
+                          if esc: esc = False
+                          elif ch == "\\": esc = True
+                          elif ch == '"': in_str = False
+                          continue
+                      if ch == '"': in_str = True
+                      elif ch == "{": depth += 1
+                      elif ch == "}":
+                          depth -= 1
+                          if depth == 0:
+                              try: return json.loads(html[start:pos+1])
+                              except Exception: break
               return None
 
           async def main():
-              async with SafeFetcher(timeout=20) as fetcher:
-                  t = time.time()
-                  _, st, _, body = await fetcher.fetch_bytes("https://www.youtube.com/watch?v=dQw4w9WgXcQ", max_bytes=5_000_000, headers={"Accept-Language": "en-US,en;q=0.8"})
-                  html = body.decode("utf-8", "replace")
-                  pr = extract_json(html, "ytInitialPlayerResponse")
-                  print("watch", st, round(time.time()-t,1), "player", bool(pr), "size", len(body))
-                  if pr:
-                      print("playability", ((pr.get("playabilityStatus") or {}).get("status")), str(((pr.get("playabilityStatus") or {}).get("reason")) or "")[:60])
-                      vd = pr.get("videoDetails") or {}
-                      print("details", str(vd.get("title"))[:25], vd.get("lengthSeconds"), str(vd.get("author"))[:20])
-                      sd = pr.get("streamingData") or {}
-                      fmts = sd.get("formats") or []
-                      afmts = sd.get("adaptiveFormats") or []
-                      print("formats", len(fmts), "adaptive", len(afmts))
-                      allf = fmts + afmts
-                      for f in allf[:14]:
-                          print(" fmt", f.get("itag"), str(f.get("mimeType") or "")[:26], "h", f.get("height"), f.get("qualityLabel"), "url" if f.get("url") else ("cipher" if f.get("signatureCipher") else "no-url"), "clen", f.get("contentLength"), "br", f.get("bitrate"), "qual", f.get("audioQuality"))
-                      print("with-url", sum(1 for f in allf if f.get("url")), "of", len(allf))
-                      urls = [f["url"] for f in allf if f.get("url")]
-                      if urls:
-                          try:
-                              req_url = urls[0]
+              variants = [
+                  ("www", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+                  ("www-bpctr", "https://www.youtube.com/watch?v=dQw4w9WgXcQ&bpctr=9999999999&has_verified=1"),
+                  ("m", "https://m.youtube.com/watch?v=dQw4w9WgXcQ"),
+                  ("music", "https://music.youtube.com/watch?v=dQw4w9WgXcQ"),
+                  ("embed", "https://www.youtube.com/embed/dQw4w9WgXcQ"),
+                  ("nocookie", "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"),
+              ]
+              async with SafeFetcher(timeout=15) as fetcher:
+                  for name, url in variants:
+                      t = time.time()
+                      try:
+                          _, st, _, body = await fetcher.fetch_bytes(url, max_bytes=5_000_000, headers={"Accept-Language": "en-US,en;q=0.8"})
+                          html = body.decode("utf-8", "replace")
+                          pr = extract_json(html, "ytInitialPlayerResponse")
+                          info = ""
+                          if pr:
+                              sd = pr.get("streamingData") or {}
+                              fmts = (sd.get("formats") or []) + (sd.get("adaptiveFormats") or [])
+                              info = f"play={((pr.get('playabilityStatus') or {}).get('status'))} n={len(fmts)} urls={sum(1 for f in fmts if f.get('url'))} cipher={sum(1 for f in fmts if f.get('signatureCipher'))}"
+                          print("variant", name, st, round(time.time()-t,1), len(body), "player", bool(pr), info)
+                          if pr and any(f.get("url") for f in ((pr.get("streamingData") or {}).get("formats") or []) + ((pr.get("streamingData") or {}).get("adaptiveFormats") or [])):
+                              first = next(f for f in ((pr.get("streamingData") or {}).get("formats") or []) + ((pr.get("streamingData") or {}).get("adaptiveFormats") or []) if f.get("url"))
                               async with __import__("aiohttp").ClientSession() as s:
-                                  async with s.get(req_url, headers={"Range": "bytes=0-1023", "User-Agent": "Mozilla/5.0"}) as r:
+                                  async with s.get(first["url"], headers={"Range": "bytes=0-1023", "User-Agent": "Mozilla/5.0"}) as r:
                                       chunk = await r.content.read(1024)
-                                      print("stream-test", r.status, len(chunk), urlsplit(req_url).hostname)
-                          except Exception as e:
-                              print("stream-test", type(e).__name__, str(e)[:90])
-
-                  t = time.time()
-                  _, st, _, body = await fetcher.fetch_bytes("https://www.youtube.com/results?search_query=" + quote_plus("kouman"), max_bytes=5_000_000, headers={"Accept-Language": "en-US,en;q=0.8"})
-                  html = body.decode("utf-8", "replace")
-                  data = extract_json(html, "ytInitialData")
-                  print("search-page", st, round(time.time()-t,1), "ytInitialData", bool(data), "size", len(body))
-                  if data:
-                      found = []
-                      def walk(node):
-                          if isinstance(node, dict):
-                              vr = node.get("videoRenderer")
-                              if isinstance(vr, dict) and len(found) < 3:
-                                  found.append(vr)
-                              for v in node.values(): walk(v)
-                          elif isinstance(node, list):
-                              for v in node: walk(v)
-                      walk(data)
-                      for vr in found:
-                          print(" vr", vr.get("videoId"), str(vr.get("title"))[:80], "len", vr.get("lengthText"), "views", str(vr.get("viewCountText"))[:60], "owner", str(vr.get("ownerText") or vr.get("longBylineText"))[:80])
+                                      print(" stream", r.status, len(chunk), urlsplit(first["url"]).hostname, str(first.get("mimeType"))[:20])
+                      except Exception as e:
+                          print("variant", name, "ERR", type(e).__name__, str(e)[:80])
 
           asyncio.run(main())
           PY
