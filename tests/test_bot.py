@@ -429,6 +429,17 @@ async def test_choice_callbacks_enqueue_jobs_and_reject_stale(db: Database, make
     await h.bot.handle_update(cb(4, f"c:{channel}:recent"))
     assert (await _jobs(db))[-1]["kind"] == "youtube_channel_recent"
 
+    channel_page = await db.add_choice(500, 500, "yt_channel", {"url": "https://youtube.com/@x", "page": 2})
+    await h.bot.handle_update(cb(11, f"c:{channel_page}:page"))
+    assert h.answers()[-1]["text"] == "در حال دریافت صفحه…"
+    assert (await _jobs(db))[-1]["kind"] == "youtube_channel_recent_page"
+    assert json.loads((await _jobs(db))[-1]["args"]) == {"channel": "https://youtube.com/@x", "page": 2}
+    channel_search = await db.add_choice(500, 500, "yt_channel_search", {"query": "tech", "page": 3})
+    await h.bot.handle_update(cb(12, f"c:{channel_search}:page"))
+    assert h.answers()[-1]["text"] == "در حال دریافت صفحه…"
+    assert (await _jobs(db))[-1]["kind"] == "youtube_channel_search_page"
+    assert json.loads((await _jobs(db))[-1]["args"]) == {"query": "tech", "page": 3}
+
     fmt = await db.add_choice(500, 500, "yt_format", {"url": "https://youtu.be/abc", "format_id": "18", "kind": "video"})
     await h.bot.handle_update(cb(5, f"c:{fmt}:dl"))
     jobs = await _jobs(db)
@@ -456,7 +467,7 @@ async def test_choice_callbacks_enqueue_jobs_and_reject_stale(db: Database, make
     assert (await _jobs(db))[-1]["kind"] == "github_asset"
 
     weird = await db.add_choice(500, 500, "other", {})
-    await h.bot.handle_update(cb(11, f"c:{weird}:dl"))
+    await h.bot.handle_update(cb(13, f"c:{weird}:dl"))
     assert h.answers()[-1]["text"] == "این گزینه معتبر نیست."
 
 

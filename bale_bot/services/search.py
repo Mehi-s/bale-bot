@@ -3,12 +3,47 @@ from __future__ import annotations
 import asyncio
 import re
 import xml.etree.ElementTree as ET
-from urllib.parse import quote_plus, urlencode
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 from ..cache import TTLCache
 from ..config import Config
 from ..http import FetchError, SafeFetcher
 from .errors import ServiceError
+
+DDGS_BACKENDS = ("brave", "duckduckgo", "mojeek", "startpage", "yahoo", "wikipedia")
+_TRACKING_PARAMS = {"fbclid", "gclid", "mc_cid", "mc_eid"}
+
+
+def _dedupe_key(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if not key.lower().startswith("utm_") and key.lower() not in _TRACKING_PARAMS
+    ]
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, urlencode(query), ""))
+
+
+def _merge_results(groups: list[list[dict[str, str]]], limit: int) -> list[dict[str, str]]:
+    merged: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for group in groups:
+        for item in group:
+            url = str(item.get("url") or "")
+            if not (url.startswith("https://") or url.startswith("http://")):
+                continue
+            key = _dedupe_key(url)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+            if len(merged) >= limit:
+                return merged
+    return merged
 
 
 class SearchService:
@@ -26,26 +61,31 @@ class SearchService:
             raise ServiceError("عبارت جستجو خیلی کوتاه است.")
 
         async def load() -> list[dict[str, str]]:
-            errors: list[str] = []
+            groups: list[list[dict[str, str]]] = []
             if self.config.google_api_key and self.config.google_cse_id:
                 try:
                     results = await self._google(text, limit)
                     if results:
-                        return results
-                except (FetchError, ServiceError) as exc:
-                    errors.append(getattr(exc, "message", str(exc)))
-            try:
-                results = await self._ddgs(text, limit)
-                if results:
-                    return results
-            except Exception as exc:  # ddgs raises several unrelated error types
-                errors.append(str(exc))
-            try:
-                results = await self._bing_rss(text, limit)
-                if results:
-                    return results
-            except (FetchError, ServiceError, ET.ParseError) as exc:
-                errors.append(getattr(exc, "message", str(exc)))
+                        groups.append(results)
+                except (FetchError, ServiceError):
+                    pass
+            if sum(len(group) for group in groups) < limit:
+                try:
+                    results = await self._ddgs(text, limit)
+                    if results:
+                        groups.append(results)
+                except Exception:  # ddgs raises several unrelated error types
+                    pass
+            if sum(len(group) for group in groups) < limit:
+                try:
+                    results = await self._bing_rss(text, limit)
+                    if results:
+                        groups.append(results)
+                except (FetchError, ServiceError, ET.ParseError):
+                    pass
+            merged = _merge_results(groups, limit)
+            if merged:
+                return merged
             raise ServiceError("جستجوی وب در حال حاضر نتیجه‌ای برنگرداند. کمی بعد دوباره تلاش کنید.", retryable=True)
 
         return await self.cache.get_or_load(f"web:{text.lower()}:{limit}", 300, load)
@@ -81,29 +121,38 @@ class SearchService:
         return results
 
     async def _ddgs(self, query: str, limit: int) -> list[dict[str, str]]:
-        def run() -> list[dict[str, str]]:
-            from ddgs import DDGS
+        async def run_backend(backend: str) -> list[dict[str, str]]:
+            def run() -> list[dict[str, str]]:
+                from ddgs import DDGS
 
-            rows = DDGS(timeout=12).text(query, max_results=limit, safesearch="moderate")
-            return list(rows or [])
+                rows = DDGS(timeout=12).text(
+                    query, max_results=limit, safesearch="moderate", backend=backend
+                )
+                return list(rows or [])
 
-        rows = await asyncio.wait_for(asyncio.to_thread(run), timeout=25)
-        results: list[dict[str, str]] = []
-        for row in rows[:limit]:
-            if not isinstance(row, dict):
-                continue
-            link = str(row.get("href") or row.get("url") or "")
-            if not (link.startswith("https://") or link.startswith("http://")):
-                continue
-            results.append(
-                {
-                    "title": " ".join(str(row.get("title") or "").split())[:120] or link,
-                    "url": link,
-                    "snippet": " ".join(str(row.get("body") or row.get("snippet") or "").split())[:220],
-                    "source": "Web",
-                }
-            )
-        return results
+            rows = await asyncio.wait_for(asyncio.to_thread(run), timeout=18)
+            results: list[dict[str, str]] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                link = str(row.get("href") or row.get("url") or "")
+                if not (link.startswith("https://") or link.startswith("http://")):
+                    continue
+                results.append(
+                    {
+                        "title": " ".join(str(row.get("title") or "").split())[:120] or link,
+                        "url": link,
+                        "snippet": " ".join(str(row.get("body") or row.get("snippet") or "").split())[:220],
+                        "source": "Web",
+                    }
+                )
+            return results[:limit]
+
+        outcomes = await asyncio.gather(
+            *(run_backend(backend) for backend in DDGS_BACKENDS), return_exceptions=True
+        )
+        groups = [outcome for outcome in outcomes if isinstance(outcome, list)]
+        return _merge_results(groups, limit)
 
     async def _bing_rss(self, query: str, limit: int) -> list[dict[str, str]]:
         url = f"https://www.bing.com/search?format=rss&q={quote_plus(query)}&count={min(limit, 10)}"

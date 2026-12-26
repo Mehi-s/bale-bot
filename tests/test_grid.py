@@ -5,7 +5,7 @@ import io
 import pytest
 from PIL import Image
 
-from bale_bot.grid import PAGE_SIZE, build_video_grid, format_views
+from bale_bot.grid import PAGE_SIZE, _visual, build_channel_grid, build_video_grid, format_views
 
 
 def _video(index: int) -> dict:
@@ -58,3 +58,40 @@ def test_build_video_grid_more_than_page_truncates() -> None:
 def test_build_video_grid_rejects_empty() -> None:
     with pytest.raises(ValueError):
         build_video_grid([], [])
+
+
+def _channel(index: int) -> dict:
+    return {
+        "id": f"UC{index:023d}",
+        "title": f"کانال نمونه شماره {index}",
+        "url": f"https://www.youtube.com/channel/UC{index:023d}/videos",
+        "subscribers": f"{index}K subscribers",
+        "videos": f"{index * 10} videos",
+        "description": "توضیحات کوتاه کانال",
+        "thumbnail": f"https://yt3.example.com/{index}.jpg",
+    }
+
+
+def test_visual_preserves_persian_digit_order_and_ltr_prefix() -> None:
+    rtl = _visual("آموزش ۲۰۲۶", True)
+    assert rtl.startswith("۲۰۲۶")
+    assert "۶۲۰۲" not in rtl
+    mixed = _visual("Top 10 آموزش Python vs Rust", True)
+    assert mixed.startswith("Top 10 ")
+    assert _visual("سلام Hi", False) == "Hi"
+
+
+def test_build_channel_grid_full_and_partial_pages() -> None:
+    avatar = io.BytesIO()
+    Image.new("RGB", (200, 200), (30, 120, 200)).save(avatar, format="PNG")
+    channels = [_channel(index) for index in range(1, PAGE_SIZE + 1)]
+    data = build_channel_grid(channels, [avatar.getvalue(), b"not-an-image", None])
+    assert data[:2] == b"\xff\xd8"
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.format == "JPEG"
+        assert image.size == (1016, 1536)
+    partial = build_channel_grid(channels[:3], [])
+    with Image.open(io.BytesIO(partial)) as image:
+        assert image.size == (1016, 780)
+    with pytest.raises(ValueError):
+        build_channel_grid([], [])

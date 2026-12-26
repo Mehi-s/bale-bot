@@ -301,15 +301,17 @@ class SafeFetcher:
         *,
         headers: dict[str, str] | None = None,
         method: str = "GET",
+        timeout: aiohttp.ClientTimeout | None = None,
     ) -> tuple[aiohttp.ClientResponse, str]:
         session = await self._ensure_session()
         current = url.strip()
         for _ in range(MAX_REDIRECTS + 1):
             await self._pin(current)
             try:
-                response = await session.request(
-                    method, current, headers=headers, allow_redirects=False
-                )
+                request_kwargs: dict[str, Any] = {"headers": headers, "allow_redirects": False}
+                if timeout is not None:
+                    request_kwargs["timeout"] = timeout
+                response = await session.request(method, current, **request_kwargs)
             except TimeoutError as exc:
                 raise FetchError("مهلت اتصال به مقصد به پایان رسید.", retryable=True) from exc
             except aiohttp.ClientError as exc:
@@ -332,8 +334,12 @@ class SafeFetcher:
         *,
         max_bytes: int,
         headers: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> DownloadResult:
-        response, final_url = await self._open_pinned(url, headers=headers)
+        client_timeout = (
+            aiohttp.ClientTimeout(total=timeout, sock_connect=15, sock_read=60) if timeout is not None else None
+        )
+        response, final_url = await self._open_pinned(url, headers=headers, timeout=client_timeout)
         try:
             if response.status >= 400:
                 status = response.status

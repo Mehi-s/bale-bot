@@ -12,7 +12,7 @@ from urllib.parse import quote_plus, urlsplit, urlunsplit
 
 from ..cache import TTLCache
 from ..config import Config
-from ..http import FetchError, SafeFetcher
+from ..http import FetchError, SafeFetcher, TooLargeError
 from .errors import ServiceError
 
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
@@ -45,11 +45,37 @@ _CLIENT_FAILURE_MARKERS = (
     "not available on this app",
     "client",
 )
+INVIDIOUS_LIST_URL = "https://api.invidious.io/instances.json?pretty=1&sort_by=type,users"
+INVIDIOUS_FALLBACK_HOSTS = (
+    "https://yt.chocolatemoo53.com",
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://invidious.tiekoetter.com",
+    "https://yewtu.be",
+    "https://iv.melmac.space",
+    "https://invidious.privacyredirect.com",
+)
+INVIDIOUS_AUDIO_LABEL = "صوت (M4A)"
+_INVIDIOUS_INSTANCE_TTL = 900.0
+_INVIDIOUS_LIST_TTL = 3600.0
 
 
 def _clean(text: Any, limit: int = 120) -> str:
     value = " ".join(str(text or "").split())
     return value[:limit]
+
+
+def _text_value(node: Any) -> str:
+    if not isinstance(node, dict):
+        return ""
+    simple = node.get("simpleText")
+    if isinstance(simple, str) and simple.strip():
+        return simple
+    runs = node.get("runs")
+    if isinstance(runs, list):
+        return "".join(str(run.get("text") or "") for run in runs if isinstance(run, dict))
+    content = node.get("content")
+    return content if isinstance(content, str) else ""
 
 
 def parse_video_id(value: str) -> str | None:
@@ -114,12 +140,63 @@ def _estimate_size(fmt: dict[str, Any], duration: float) -> int | None:
     return None
 
 
+def _invidious_mime(fmt: dict[str, Any]) -> str:
+    return str(fmt.get("type") or "").split(";")[0].strip().lower()
+
+
+def _invidious_height(fmt: dict[str, Any]) -> int:
+    for key in ("qualityLabel", "resolution"):
+        match = re.match(r"(\d+)p", str(fmt.get(key) or ""))
+        if match:
+            return int(match.group(1))
+    match = re.search(r"x(\d+)$", str(fmt.get("size") or ""))
+    if match:
+        return int(match.group(1))
+    return 0
+
+
+def _invidious_size(fmt: dict[str, Any], duration: float) -> int | None:
+    clen = fmt.get("clen")
+    if clen is not None:
+        try:
+            value = int(str(clen))
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    bitrate = fmt.get("bitrate")
+    if bitrate and duration > 0:
+        try:
+            return int(float(str(bitrate)) / 8 * duration)
+        except ValueError:
+            return None
+    return None
+
+
+def _invidious_is_m4a_audio(fmt: dict[str, Any]) -> bool:
+    mime = _invidious_mime(fmt)
+    if mime == "audio/mp4":
+        return True
+    return str(fmt.get("container") or "").lower() in {"m4a", "mp4"} and mime.startswith("audio/")
+
+
+def _invidious_bitrate(fmt: dict[str, Any]) -> int:
+    try:
+        return int(float(str(fmt.get("bitrate") or 0)))
+    except ValueError:
+        return 0
+
+
 class YoutubeService:
     def __init__(self, config: Config, cache: TTLCache, fetcher: SafeFetcher | None = None) -> None:
         self.config = config
         self.cache = cache
         self.fetcher = fetcher
         self._cookies_file: Path | None = None
+        self._invidious_host: str | None = None
+        self._invidious_host_at = 0.0
+        self._invidious_list: list[str] = []
+        self._invidious_list_at = 0.0
 
     def _common_args(self) -> list[str]:
         args = ["--ignore-config", "--no-warnings", "--socket-timeout", "20", "--retries", "2"]
@@ -217,6 +294,478 @@ class YoutubeService:
         if last_error is not None:
             raise last_error
         return last_code, last_stdout, last_stderr
+
+    # --- Alternative frontend fallback -----------------------------------
+    async def _get_json(
+        self, url: str, *, max_bytes: int = 2_000_000, headers: dict[str, str] | None = None
+    ) -> Any:
+        if self.fetcher is not None:
+            return await self.fetcher.fetch_json(url, max_bytes=max_bytes, headers=headers)
+        async with SafeFetcher(timeout=15) as fetcher:
+            return await fetcher.fetch_json(url, max_bytes=max_bytes, headers=headers)
+
+    async def _fetch_stream(self, url: str, dest: Path, *, max_bytes: int, timeout: float = 600) -> None:
+        if self.fetcher is not None:
+            await self.fetcher.download_to(url, dest, max_bytes=max_bytes, timeout=timeout)
+            return
+        async with SafeFetcher(timeout=timeout) as fetcher:
+            await fetcher.download_to(url, dest, max_bytes=max_bytes, timeout=timeout)
+
+    async def _run_ffmpeg(self, args: list[str], timeout: float = 240) -> None:
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            raise ServiceError("ابزار تبدیل ویدیو روی سرور در دسترس نیست.", code="ffmpeg") from exc
+        try:
+            _, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        except TimeoutError as exc:
+            process.kill()
+            await process.wait()
+            raise ServiceError("پردازش ویدیو بیش از حد طول کشید. دوباره تلاش کنید.", retryable=True) from exc
+        if process.returncode != 0:
+            raise ServiceError("پردازش ویدیو ناموفق بود. دوباره تلاش کنید.", retryable=True)
+
+    async def _invidious_dynamic_hosts(self) -> list[str]:
+        now = time.monotonic()
+        if now - self._invidious_list_at < _INVIDIOUS_LIST_TTL:
+            return list(self._invidious_list)
+        self._invidious_list_at = now
+        hosts: list[str] = []
+        try:
+            data = await asyncio.wait_for(
+                self._get_json(INVIDIOUS_LIST_URL, max_bytes=1_000_000), timeout=12
+            )
+        except Exception:  # noqa: BLE001 - directory is optional
+            data = None
+        if isinstance(data, list):
+            for entry in data:
+                if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                    continue
+                info = entry[1]
+                if not isinstance(info, dict) or info.get("type") != "https" or info.get("api") is False:
+                    continue
+                uri = str(info.get("uri") or "").strip().rstrip("/")
+                if uri.startswith("https://") and uri not in hosts:
+                    hosts.append(uri)
+                if len(hosts) >= 12:
+                    break
+        self._invidious_list = hosts
+        return list(hosts)
+
+    async def _invidious_candidates(self) -> list[str]:
+        hosts: list[str] = []
+        if self._invidious_host and time.monotonic() - self._invidious_host_at < _INVIDIOUS_INSTANCE_TTL:
+            hosts.append(self._invidious_host)
+        for host in INVIDIOUS_FALLBACK_HOSTS:
+            if host not in hosts:
+                hosts.append(host)
+        return hosts
+
+    async def _invidious_fetch(self, host: str, video_id: str) -> dict[str, Any] | None:
+        url = f"{host}/api/v1/videos/{video_id}?local=true"
+        try:
+            data = await asyncio.wait_for(
+                self._get_json(url, max_bytes=2_000_000, headers={"Accept-Language": "en-US,en;q=0.8"}),
+                timeout=8,
+            )
+        except Exception:  # noqa: BLE001 - try the next public instance
+            return None
+        if (
+            isinstance(data, dict)
+            and data.get("videoId") == video_id
+            and (data.get("adaptiveFormats") or data.get("formatStreams"))
+        ):
+            self._invidious_host = host
+            self._invidious_host_at = time.monotonic()
+            return data
+        return None
+
+    async def _invidious_video(
+        self, video_id: str, exclude: set[str] | None = None
+    ) -> tuple[str, dict[str, Any]]:
+        hosts = await self._invidious_candidates()
+        for host in hosts:
+            if exclude and host in exclude:
+                continue
+            data = await self._invidious_fetch(host, video_id)
+            if data is not None:
+                return host, data
+        for host in await self._invidious_dynamic_hosts():
+            if host in hosts or (exclude and host in exclude):
+                continue
+            data = await self._invidious_fetch(host, video_id)
+            if data is not None:
+                return host, data
+        raise ServiceError(
+            "سرویس جایگزین یوتیوب در دسترس نیست. کمی بعد دوباره تلاش کنید.",
+            retryable=True,
+            code="invidious_unavailable",
+        )
+
+    @staticmethod
+    def _invidious_info(
+        video_id: str,
+        data: dict[str, Any],
+        *,
+        allowed_qualities: list[int],
+        max_duration: int,
+    ) -> dict[str, Any]:
+        if data.get("liveNow") or data.get("isUpcoming"):
+            raise ServiceError("ویدیوهای زنده و پخش‌های زمان‌بندی‌شده پشتیبانی نمی‌شوند.")
+        try:
+            duration = int(float(data.get("lengthSeconds") or 0))
+        except (TypeError, ValueError):
+            duration = 0
+        if duration <= 0:
+            raise ServiceError("مدت این ویدیو نامشخص است و امکان دانلود آن نیست.")
+        if max_duration and duration > max_duration:
+            raise ServiceError("مدت این ویدیو از سقف مجاز بیشتر است.")
+        adaptive = [
+            fmt
+            for fmt in data.get("adaptiveFormats") or []
+            if isinstance(fmt, dict) and fmt.get("url")
+        ]
+        progressive = [
+            fmt for fmt in data.get("formatStreams") or [] if isinstance(fmt, dict) and fmt.get("url")
+        ]
+        adaptive_videos = [
+            fmt
+            for fmt in adaptive
+            if _invidious_mime(fmt).startswith("video/") and _invidious_height(fmt)
+        ]
+        progressive_videos = [
+            fmt
+            for fmt in progressive
+            if _invidious_mime(fmt).startswith("video/") and _invidious_height(fmt)
+        ]
+        audio_formats = [fmt for fmt in adaptive if _invidious_mime(fmt).startswith("audio/")]
+        if not audio_formats:
+            audio_formats = [fmt for fmt in progressive if _invidious_mime(fmt).startswith("audio/")]
+        best_audio = max(
+            audio_formats,
+            key=lambda fmt: (1 if _invidious_is_m4a_audio(fmt) else 0, _invidious_bitrate(fmt)),
+            default=None,
+        )
+        audio_size = _invidious_size(best_audio, float(duration)) if best_audio else None
+        if best_audio is not None and audio_size is None:
+            audio_size = int(128_000 / 8 * duration)
+        max_source_height = max(
+            (
+                _invidious_height(fmt)
+                for fmt in (*adaptive_videos, *progressive_videos)
+            ),
+            default=0,
+        )
+        options: list[dict[str, Any]] = []
+        for height in sorted(set(allowed_qualities)):
+            if height <= 0 or (max_source_height and height > max_source_height):
+                continue
+            exact_adaptive = [fmt for fmt in adaptive_videos if _invidious_height(fmt) == height]
+            exact_progressive = [
+                fmt for fmt in progressive_videos if _invidious_height(fmt) == height
+            ]
+            chosen: dict[str, Any] | None = None
+            muxed = False
+            if exact_adaptive:
+                exact_adaptive.sort(
+                    key=lambda fmt: (
+                        1
+                        if _invidious_mime(fmt) == "video/mp4"
+                        and "avc1" in str(fmt.get("type") or "").lower()
+                        else 0,
+                        1 if _invidious_mime(fmt) == "video/mp4" else 0,
+                        _invidious_bitrate(fmt),
+                    ),
+                    reverse=True,
+                )
+                chosen = exact_adaptive[0]
+            elif exact_progressive:
+                muxed = True
+                exact_progressive.sort(
+                    key=lambda fmt: (
+                        1 if _invidious_mime(fmt) == "video/mp4" else 0,
+                        _invidious_bitrate(fmt),
+                    ),
+                    reverse=True,
+                )
+                chosen = exact_progressive[0]
+            if chosen is None:
+                continue
+            estimate = _invidious_size(chosen, float(duration))
+            if estimate is not None and not muxed:
+                estimate += audio_size or 0
+            if estimate is not None and estimate <= 0:
+                estimate = None
+            options.append(
+                {
+                    "height": height,
+                    "label": f"{height}p",
+                    "estimate_bytes": estimate,
+                    "ext": "mp4",
+                }
+            )
+        audio_option = None
+        if best_audio is not None:
+            audio_option = {
+                "label": INVIDIOUS_AUDIO_LABEL,
+                "estimate_bytes": audio_size,
+                "ext": "m4a",
+            }
+        return {
+            "id": video_id,
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+            "title": _clean(data.get("title") or "ویدیو", 100),
+            "channel": _clean(data.get("author") or "", 60),
+            "duration": duration,
+            "thumbnail": f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg",
+            "video_options": options,
+            "audio_option": audio_option,
+        }
+
+    async def _download_invidious_stream(self, url: str, dest: Path, max_bytes: int) -> None:
+        try:
+            await self._fetch_stream(url, dest, max_bytes=max_bytes)
+        except TooLargeError as exc:
+            dest.unlink(missing_ok=True)
+            raise ServiceError(
+                "حجم فایل دانلودشده از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+            ) from exc
+        except FetchError as exc:
+            dest.unlink(missing_ok=True)
+            raise ServiceError(
+                "دریافت ویدیو از سرویس جایگزین یوتیوب ناموفق بود.",
+                retryable=True,
+                code="invidious_stream",
+            ) from exc
+
+    @staticmethod
+    def _invidious_pick_video(
+        data: dict[str, Any], requested_height: int
+    ) -> tuple[dict[str, Any] | None, bool]:
+        adaptive = [
+            fmt
+            for fmt in data.get("adaptiveFormats") or []
+            if isinstance(fmt, dict) and fmt.get("url")
+        ]
+        progressive = [
+            fmt for fmt in data.get("formatStreams") or [] if isinstance(fmt, dict) and fmt.get("url")
+        ]
+
+        def rank(fmt: dict[str, Any]) -> tuple[int, int, int]:
+            return (
+                1
+                if _invidious_mime(fmt) == "video/mp4"
+                and "avc1" in str(fmt.get("type") or "").lower()
+                else 0,
+                1 if _invidious_mime(fmt) == "video/mp4" else 0,
+                _invidious_bitrate(fmt),
+            )
+
+        pools: tuple[tuple[list[dict[str, Any]], bool], ...] = (
+            (
+                [
+                    fmt
+                    for fmt in adaptive
+                    if _invidious_mime(fmt).startswith("video/") and _invidious_height(fmt)
+                ],
+                False,
+            ),
+            (
+                [
+                    fmt
+                    for fmt in progressive
+                    if _invidious_mime(fmt).startswith("video/") and _invidious_height(fmt)
+                ],
+                True,
+            ),
+        )
+        for pool, muxed in pools:
+            exact = [fmt for fmt in pool if _invidious_height(fmt) == requested_height]
+            if exact:
+                return max(exact, key=rank), muxed
+        for pool, muxed in pools:
+            lower = [fmt for fmt in pool if _invidious_height(fmt) <= requested_height]
+            if lower:
+                best_height = max(_invidious_height(fmt) for fmt in lower)
+                return max(
+                    (fmt for fmt in lower if _invidious_height(fmt) == best_height), key=rank
+                ), muxed
+        for pool, muxed in pools:
+            if pool:
+                best_height = min(_invidious_height(fmt) for fmt in pool)
+                return max(
+                    (fmt for fmt in pool if _invidious_height(fmt) == best_height), key=rank
+                ), muxed
+        return None, False
+
+    @staticmethod
+    def _invidious_audio(data: dict[str, Any]) -> dict[str, Any] | None:
+        formats = [
+            fmt
+            for fmt in data.get("adaptiveFormats") or []
+            if isinstance(fmt, dict) and fmt.get("url") and _invidious_mime(fmt).startswith("audio/")
+        ]
+        if not formats:
+            formats = [
+                fmt
+                for fmt in data.get("formatStreams") or []
+                if isinstance(fmt, dict) and fmt.get("url") and _invidious_mime(fmt).startswith("audio/")
+            ]
+        return max(
+            formats,
+            key=lambda fmt: (1 if _invidious_is_m4a_audio(fmt) else 0, _invidious_bitrate(fmt)),
+            default=None,
+        )
+
+    async def _invidious_download_once(
+        self,
+        data: dict[str, Any],
+        video_id: str,
+        dest_dir: Path,
+        *,
+        height: int | None,
+        audio: bool,
+        max_bytes: int,
+    ) -> dict[str, Any]:
+        if data.get("liveNow") or data.get("isUpcoming"):
+            raise ServiceError("ویدیوهای زنده و پخش‌های زمان‌بندی‌شده پشتیبانی نمی‌شوند.")
+        try:
+            duration = float(data.get("lengthSeconds") or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        if audio:
+            chosen = self._invidious_audio(data)
+            if chosen is None:
+                raise ServiceError("صوت این ویدیو پیدا نشد.")
+            estimate = _invidious_size(chosen, duration)
+            if estimate is not None and estimate > max_bytes:
+                raise ServiceError(
+                    "حجم فایل دانلودشده از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+                )
+            is_m4a = _invidious_is_m4a_audio(chosen)
+            temp = dest_dir / f"{video_id}.audio.{'m4a' if is_m4a else 'webm'}"
+            final = dest_dir / f"{video_id}.m4a"
+            try:
+                await self._download_invidious_stream(str(chosen["url"]), temp, max_bytes)
+                if is_m4a:
+                    temp.replace(final)
+                else:
+                    await self._run_ffmpeg(["-i", str(temp), "-vn", "-c:a", "aac", "-b:a", "128k", str(final)])
+            finally:
+                if temp != final:
+                    temp.unlink(missing_ok=True)
+            return self._invidious_result(final, video_id, "audio", max_bytes)
+
+        requested = int(height or 720)
+        chosen_video, muxed = self._invidious_pick_video(data, requested)
+        if chosen_video is None:
+            raise ServiceError("قالب قابل دانلودی برای این ویدیو پیدا نشد.")
+        chosen_audio = None if muxed else self._invidious_audio(data)
+        estimate = _invidious_size(chosen_video, duration)
+        audio_estimate = _invidious_size(chosen_audio, duration) if chosen_audio else 0
+        if estimate is not None:
+            total_estimate = estimate + (audio_estimate or 0)
+            if total_estimate > max_bytes:
+                raise ServiceError(
+                    "حجم فایل دانلودشده از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+                )
+        video_mime = _invidious_mime(chosen_video)
+        video_ext = "mp4" if video_mime == "video/mp4" else "webm"
+        video_temp = dest_dir / f"{video_id}.video.{video_ext}"
+        final = dest_dir / f"{video_id}.mp4"
+        audio_temp: Path | None = None
+        try:
+            await self._download_invidious_stream(str(chosen_video["url"]), video_temp, max_bytes)
+            if muxed or chosen_audio is None:
+                if video_ext == "mp4":
+                    video_temp.replace(final)
+                else:
+                    await self._run_ffmpeg(
+                        ["-i", str(video_temp), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", str(final)]
+                    )
+            else:
+                audio_is_m4a = _invidious_is_m4a_audio(chosen_audio)
+                audio_ext = "m4a" if audio_is_m4a else "webm"
+                audio_temp = dest_dir / f"{video_id}.audio.{audio_ext}"
+                await self._download_invidious_stream(str(chosen_audio["url"]), audio_temp, max_bytes)
+                video_codec = ["-c:v", "copy"] if video_ext == "mp4" else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]
+                audio_codec = ["-c:a", "copy"] if audio_is_m4a else ["-c:a", "aac", "-b:a", "128k"]
+                await self._run_ffmpeg(
+                    ["-i", str(video_temp), "-i", str(audio_temp), *video_codec, *audio_codec, "-movflags", "+faststart", str(final)]
+                )
+        finally:
+            video_temp.unlink(missing_ok=True)
+            if audio_temp is not None:
+                audio_temp.unlink(missing_ok=True)
+        return self._invidious_result(final, video_id, "video", max_bytes)
+
+    @staticmethod
+    def _invidious_result(path: Path, video_id: str, kind: str, max_bytes: int) -> dict[str, Any]:
+        if not path.is_file():
+            raise ServiceError("فایل خروجی ویدیو ساخته نشد. دوباره تلاش کنید.", retryable=True)
+        size = path.stat().st_size
+        if size > max_bytes:
+            path.unlink(missing_ok=True)
+            raise ServiceError(
+                "حجم فایل دانلودشده از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+            )
+        if size <= 0:
+            path.unlink(missing_ok=True)
+            raise ServiceError("فایل خروجی خالی بود؛ دوباره تلاش کنید.", retryable=True)
+        return {
+            "path": path,
+            "size": size,
+            "title": video_id,
+            "kind": kind,
+            "ext": path.suffix.lstrip(".") or ("m4a" if kind == "audio" else "mp4"),
+        }
+
+    async def _invidious_download(
+        self,
+        video_id: str,
+        dest_dir: Path,
+        *,
+        height: int | None,
+        audio: bool,
+        max_bytes: int,
+    ) -> dict[str, Any]:
+        last_error: ServiceError | None = None
+        failed: set[str] = set()
+        for _ in range(2):
+            try:
+                host, data = await self._invidious_video(video_id, exclude=failed)
+            except ServiceError as exc:
+                if last_error is None:
+                    last_error = exc
+                break
+            try:
+                return await self._invidious_download_once(
+                    data, video_id, dest_dir, height=height, audio=audio, max_bytes=max_bytes
+                )
+            except ServiceError as exc:
+                last_error = exc
+                if exc.code != "invidious_stream":
+                    raise
+                failed.add(host)
+                if self._invidious_host == host:
+                    self._invidious_host = None
+                    self._invidious_host_at = 0.0
+        if last_error is not None:
+            raise last_error
+        raise ServiceError(
+            "دریافت ویدیو از سرویس جایگزین یوتیوب ناموفق بود. کمی بعد دوباره تلاش کنید.",
+            retryable=True,
+        )
 
     async def search_videos(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
         text = _clean(query, 150)
@@ -316,13 +865,7 @@ class YoutubeService:
                     renderer = node.get("channelRenderer")
                     if isinstance(renderer, dict):
                         channel_id = str(renderer.get("channelId") or "")
-                        title = renderer.get("title") or {}
-                        runs = title.get("runs") if isinstance(title, dict) else None
-                        name = ""
-                        if runs and isinstance(runs[0], dict):
-                            name = str(runs[0].get("text") or "")
-                        elif isinstance(title, dict):
-                            name = str(title.get("simpleText") or "")
+                        name = _text_value(renderer.get("title"))
                         if channel_id and channel_id not in seen:
                             seen.add(channel_id)
                             thumb = (
@@ -330,24 +873,17 @@ class YoutubeService:
                                 if isinstance(renderer.get("thumbnail"), dict)
                                 else ""
                             )
-                            description = ""
-                            desc_node = renderer.get("descriptionSnippet")
-                            if isinstance(desc_node, dict) and desc_node.get("runs"):
-                                description = "".join(str(run.get("text") or "") for run in desc_node["runs"] if isinstance(run, dict))
+                            description = _text_value(renderer.get("descriptionSnippet"))
                             channels.append(
                                 {
                                     "id": channel_id,
                                     "title": _clean(name or channel_id, 80),
                                     "url": f"https://www.youtube.com/channel/{channel_id}/videos",
-                                    "handle": _clean(renderer.get("subscriberCountText", {}).get("simpleText", "") if isinstance(renderer.get("subscriberCountText"), dict) else "", 40),
+                                    "handle": _clean(_text_value(renderer.get("subscriberCountText")), 40),
+                                    "subscribers": _clean(_text_value(renderer.get("subscriberCountText")), 40),
+                                    "videos": _clean(_text_value(renderer.get("videoCountText")), 40),
                                     "description": _clean(description, 100),
                                     "thumbnail": str(thumb or ""),
-                                    "subscribers": _clean(
-                                        (renderer.get("videoCountText") or {}).get("simpleText", "")
-                                        if isinstance(renderer.get("videoCountText"), dict)
-                                        else "",
-                                        40,
-                                    ),
                                 }
                             )
                     for value in node.values():
@@ -415,13 +951,26 @@ class YoutubeService:
 
         async def load() -> dict[str, Any]:
             args = ["--dump-single-json", "--no-playlist", canonical]
-            code, stdout, stderr = await self._run_with_clients(args, timeout=45)
-            if code != 0:
-                raise self._friendly_error(stderr)
             try:
-                info = json.loads(stdout)
-            except ValueError as exc:
-                raise ServiceError("اطلاعات ویدیو قابل خواندن نبود.", retryable=True) from exc
+                code, stdout, stderr = await self._run_with_clients(args, timeout=45)
+                if code != 0:
+                    raise self._friendly_error(stderr)
+                try:
+                    info = json.loads(stdout)
+                except ValueError as exc:
+                    raise ServiceError("اطلاعات ویدیو قابل خواندن نبود.", retryable=True) from exc
+            except ServiceError as exc:
+                if not exc.retryable:
+                    raise
+                try:
+                    _, data = await self._invidious_video(video_id)
+                    return self._invidious_info(
+                        video_id, data, allowed_qualities=allowed_qualities, max_duration=max_duration
+                    )
+                except ServiceError as fallback:
+                    if fallback.code == "invidious_unavailable":
+                        raise exc from fallback
+                    raise
             if info.get("is_live") or info.get("live_status") in {"is_live", "is_upcoming"}:
                 raise ServiceError("ویدیوهای زنده و پخش‌های زمان‌بندی‌شده پشتیبانی نمی‌شوند.")
             duration = info.get("duration")
@@ -527,9 +1076,21 @@ class YoutubeService:
                 "after_move:filepath",
             ]
         args.append(f"https://www.youtube.com/watch?v={video_id}")
-        code, stdout, stderr = await self._run_with_clients(args, timeout=240)
-        if code != 0:
-            raise self._friendly_error(stderr)
+        try:
+            code, stdout, stderr = await self._run_with_clients(args, timeout=240)
+            if code != 0:
+                raise self._friendly_error(stderr)
+        except ServiceError as exc:
+            if not exc.retryable:
+                raise
+            try:
+                return await self._invidious_download(
+                    video_id, dest_dir, height=height, audio=audio, max_bytes=max_bytes
+                )
+            except ServiceError as fallback:
+                if fallback.code == "invidious_unavailable":
+                    raise exc from fallback
+                raise
         paths = [line.strip() for line in stdout.splitlines() if line.strip()]
         result_path: Path | None = None
         for line in reversed(paths):

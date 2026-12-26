@@ -11,9 +11,12 @@ from bale_bot.http import DownloadResult, FetchError, TooLargeError
 from bale_bot.services.errors import ServiceError
 from bale_bot.services.github import GithubService, parse_github_input
 from bale_bot.services.reader import ReaderService, _decode
-from bale_bot.services.search import SearchService
+from bale_bot.services.search import DDGS_BACKENDS, SearchService
 from bale_bot.services.telegram_web import TelegramWebService, parse_channel_input
 from bale_bot.services.youtube import (
+    INVIDIOUS_AUDIO_LABEL,
+    INVIDIOUS_FALLBACK_HOSTS,
+    INVIDIOUS_LIST_URL,
     YOUTUBE_CLIENT_ATTEMPTS,
     YoutubeService,
     make_temp_dir,
@@ -74,8 +77,18 @@ class FakeFetcher:
             raise FetchError(f"HTTP {status}", status=status, retryable=status >= 500 or status == 429)
         return json.loads(body.decode("utf-8"))
 
-    async def download_to(self, url: str, dest: Path, *, max_bytes: int, headers: dict[str, str] | None = None) -> DownloadResult:
-        self.download_calls.append({"url": url, "max_bytes": max_bytes, "headers": dict(headers or {})})
+    async def download_to(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        max_bytes: int,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> DownloadResult:
+        self.download_calls.append(
+            {"url": url, "max_bytes": max_bytes, "headers": dict(headers or {}), "timeout": timeout}
+        )
         payload = self.downloads.get(url)
         if payload is None:
             raise AssertionError(f"unexpected download: {url}")
@@ -273,7 +286,8 @@ async def test_youtube_search_channels_parses_initial_data(make_config, monkeypa
     assert first["handle"] == "1K subscribers"
     assert first["description"] == "Desc here"
     assert first["thumbnail"] == "https://yt3/big.jpg"
-    assert first["subscribers"] == "10 videos"
+    assert first["subscribers"] == "1K subscribers"
+    assert first["videos"] == "10 videos"
     second = channels[1]
     assert second["title"] == "Second"
     assert second["description"] == ""
@@ -398,6 +412,160 @@ async def test_youtube_video_formats_audio_estimate_fallback(make_config, monkey
     result = await service.video_formats("https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[720], max_duration=600)
     assert result["video_options"][0]["estimate_bytes"] == 5_600_000
     assert result["audio_option"] == {"label": "صوت (M4A)", "estimate_bytes": 1_600_000, "ext": "m4a"}
+
+
+def _invidious_payload(video_id: str = "dQw4w9WgXcQ") -> dict[str, Any]:
+    return {
+        "videoId": video_id,
+        "title": "  Fallback   Title ",
+        "author": "Fallback Chan",
+        "lengthSeconds": 100,
+        "adaptiveFormats": [
+            {
+                "type": 'video/mp4; codecs="avc1.64001f"',
+                "qualityLabel": "720p",
+                "bitrate": "800000",
+                "clen": "10000000",
+                "url": "https://yt.chocolatemoo53.com/videoplayback/mp4-720",
+            },
+            {
+                "type": 'video/webm; codecs="vp9"',
+                "qualityLabel": "1080p",
+                "bitrate": "1500000",
+                "clen": "19000000",
+                "url": "https://yt.chocolatemoo53.com/videoplayback/webm-1080",
+            },
+            {
+                "type": 'audio/mp4; codecs="mp4a.40.2"',
+                "bitrate": "128000",
+                "clen": "1600000",
+                "url": "https://yt.chocolatemoo53.com/videoplayback/m4a-128",
+            },
+            {
+                "type": 'audio/webm; codecs="opus"',
+                "bitrate": "160000",
+                "clen": "2000000",
+                "url": "https://yt.chocolatemoo53.com/videoplayback/opus-160",
+            },
+        ],
+        "formatStreams": [
+            {
+                "type": 'video/mp4; codecs="avc1.42001E"',
+                "qualityLabel": "360p",
+                "bitrate": "400000",
+                "clen": "5000000",
+                "url": "https://yt.chocolatemoo53.com/videoplayback/mp4-360",
+            },
+        ],
+    }
+
+
+BOT_CHECK_STDERR = "ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser"
+
+
+async def test_youtube_video_formats_falls_back_to_invidious_on_bot_check(make_config, monkeypatch) -> None:
+    fetcher = FakeFetcher()
+    fetcher.add(INVIDIOUS_LIST_URL, *_json_route([]))
+    fetcher.add(
+        "https://yt.chocolatemoo53.com/api/v1/videos/dQw4w9WgXcQ?local=true",
+        *_json_route(_invidious_payload()),
+    )
+    calls = patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    result = await service.video_formats(
+        "https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[1080, 720, 480, 360], max_duration=600
+    )
+    assert result["id"] == "dQw4w9WgXcQ"
+    assert result["title"] == "Fallback Title"
+    assert result["channel"] == "Fallback Chan"
+    assert result["duration"] == 100
+    options = {item["height"]: item for item in result["video_options"]}
+    assert sorted(options) == [360, 720, 1080]
+    assert options[1080] == {"height": 1080, "label": "1080p", "estimate_bytes": 20_600_000, "ext": "mp4"}
+    assert options[720] == {"height": 720, "label": "720p", "estimate_bytes": 11_600_000, "ext": "mp4"}
+    assert options[360] == {"height": 360, "label": "360p", "estimate_bytes": 5_000_000, "ext": "mp4"}
+    assert result["audio_option"] == {"label": INVIDIOUS_AUDIO_LABEL, "estimate_bytes": 1_600_000, "ext": "m4a"}
+    assert len(calls) == len(YOUTUBE_CLIENT_ATTEMPTS)
+    assert any(
+        call["url"] == "https://yt.chocolatemoo53.com/api/v1/videos/dQw4w9WgXcQ?local=true"
+        for call in fetcher.calls
+    )
+
+
+async def test_youtube_video_formats_keeps_bot_check_when_invidious_unavailable(make_config, monkeypatch) -> None:
+    fetcher = FakeFetcher()
+    fetcher.add(INVIDIOUS_LIST_URL, *_json_route([]))
+    for host in INVIDIOUS_FALLBACK_HOSTS:
+        fetcher.add(f"{host}/api/v1/videos/dQw4w9WgXcQ?local=true", "{}", status=502)
+    patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    with pytest.raises(ServiceError, match="بررسی ربات") as exc:
+        await service.video_formats("https://youtu.be/dQw4w9WgXcQ", allowed_qualities=[720], max_duration=600)
+    assert exc.value.code == "bot_check" and exc.value.retryable is True
+    assert len(fetcher.calls) >= len(INVIDIOUS_FALLBACK_HOSTS)
+
+
+async def test_youtube_download_falls_back_to_invidious_streams(make_config, tmp_path: Path, monkeypatch) -> None:
+    fetcher = FakeFetcher()
+    fetcher.add(INVIDIOUS_LIST_URL, *_json_route([]))
+    fetcher.add(
+        "https://yt.chocolatemoo53.com/api/v1/videos/dQw4w9WgXcQ?local=true",
+        *_json_route(_invidious_payload()),
+    )
+    fetcher.downloads["https://yt.chocolatemoo53.com/videoplayback/mp4-720"] = b"VIDEO" * 1000
+    fetcher.downloads["https://yt.chocolatemoo53.com/videoplayback/m4a-128"] = b"AUDIO" * 500
+    patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+    ffmpeg_calls: list[list[str]] = []
+
+    async def fake_ffmpeg(self: YoutubeService, args: list[str], timeout: float = 240) -> None:
+        ffmpeg_calls.append(list(args))
+        Path(args[-1]).write_bytes(Path(args[1]).read_bytes() + Path(args[3]).read_bytes())
+
+    monkeypatch.setattr(YoutubeService, "_run_ffmpeg", fake_ffmpeg)
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    work = tmp_path / "inv-video"
+    result = await service.download(
+        "https://youtu.be/dQw4w9WgXcQ", work, height=720, audio=False, max_bytes=20_000_000
+    )
+    assert result["kind"] == "video" and result["ext"] == "mp4"
+    assert result["path"] == work / "dQw4w9WgXcQ.mp4"
+    assert result["size"] == 7500
+    assert sorted(path.name for path in work.iterdir()) == ["dQw4w9WgXcQ.mp4"]
+    assert len(ffmpeg_calls) == 1
+    ffmpeg_args = ffmpeg_calls[0]
+    assert ffmpeg_args[ffmpeg_args.index("-c:v") + 1] == "copy"
+    assert ffmpeg_args[ffmpeg_args.index("-c:a") + 1] == "copy"
+    assert [call["url"] for call in fetcher.download_calls] == [
+        "https://yt.chocolatemoo53.com/videoplayback/mp4-720",
+        "https://yt.chocolatemoo53.com/videoplayback/m4a-128",
+    ]
+    assert all(call["timeout"] == 600 for call in fetcher.download_calls)
+
+
+async def test_youtube_download_invidious_audio_direct_m4a(make_config, tmp_path: Path, monkeypatch) -> None:
+    fetcher = FakeFetcher()
+    fetcher.add(INVIDIOUS_LIST_URL, *_json_route([]))
+    fetcher.add(
+        "https://yt.chocolatemoo53.com/api/v1/videos/dQw4w9WgXcQ?local=true",
+        *_json_route(_invidious_payload()),
+    )
+    fetcher.downloads["https://yt.chocolatemoo53.com/videoplayback/m4a-128"] = b"AUDIO" * 500
+    patch_runner(monkeypatch, (1, "", BOT_CHECK_STDERR))
+
+    async def fail_ffmpeg(self: YoutubeService, args: list[str], timeout: float = 240) -> None:
+        raise AssertionError("ffmpeg should not run for direct m4a")
+
+    monkeypatch.setattr(YoutubeService, "_run_ffmpeg", fail_ffmpeg)
+    service = YoutubeService(make_config(), TTLCache(), fetcher)
+    work = tmp_path / "inv-audio"
+    result = await service.download("dQw4w9WgXcQ", work, audio=True, max_bytes=20_000_000)
+    assert result["kind"] == "audio" and result["ext"] == "m4a"
+    assert result["path"] == work / "dQw4w9WgXcQ.m4a"
+    assert result["size"] == 2500
+    assert [path.name for path in work.iterdir()] == ["dQw4w9WgXcQ.m4a"]
+    assert [call["url"] for call in fetcher.download_calls] == [
+        "https://yt.chocolatemoo53.com/videoplayback/m4a-128"
+    ]
 
 
 async def test_youtube_video_formats_validation_errors(make_config, monkeypatch) -> None:
@@ -1049,23 +1217,62 @@ async def test_search_ddgs_parsing(make_config, monkeypatch) -> None:
         def __init__(self, timeout: Any = None) -> None:
             self.timeout = timeout
 
-        def text(self, query: str, max_results: int | None = None, safesearch: str | None = None):
-            recorded.append((self.timeout, query, max_results, safesearch))
+        def text(
+            self,
+            query: str,
+            max_results: int | None = None,
+            safesearch: str | None = None,
+            backend: str | None = None,
+        ):
+            recorded.append((backend, self.timeout, query, max_results, safesearch))
             return [
-                {"title": " T1 ", "href": "https://x.example/a", "body": " B\n1 "},
-                {"title": "T2", "url": "https://y.example", "snippet": "S2"},
+                {"title": " T1 ", "href": f"https://x.example/{backend}?utm_source=z", "body": " B\n1 "},
+                {"title": "T2", "url": "https://y.example/", "snippet": "S2"},
                 {"title": "bad", "href": "javascript:alert(1)"},
                 "junk",
             ]
 
     monkeypatch.setattr(ddgs, "DDGS", FakeDDGS)
     service = SearchService(make_config(), TTLCache(), FakeFetcher())
-    rows = await service._ddgs("query", 3)
-    assert recorded == [(12, "query", 3, "moderate")]
-    assert rows == [
-        {"title": "T1", "url": "https://x.example/a", "snippet": "B 1", "source": "Web"},
-        {"title": "T2", "url": "https://y.example", "snippet": "S2", "source": "Web"},
-    ]
+    rows = await service._ddgs("query", 8)
+    assert {item[0] for item in recorded} == set(DDGS_BACKENDS)
+    assert len(recorded) == len(DDGS_BACKENDS)
+    assert all(item[1:] == (12, "query", 8, "moderate") for item in recorded)
+    assert rows[0] == {
+        "title": "T1",
+        "url": "https://x.example/brave?utm_source=z",
+        "snippet": "B 1",
+        "source": "Web",
+    }
+    assert rows[1] == {"title": "T2", "url": "https://y.example/", "snippet": "S2", "source": "Web"}
+    assert len(rows) == 7
+
+
+async def test_search_ddgs_dedupes_tracking_variants(make_config, monkeypatch) -> None:
+    import ddgs
+
+    class FakeDDGS:
+        def __init__(self, timeout: Any = None) -> None:
+            self.timeout = timeout
+
+        def text(self, query: str, max_results: int | None = None, safesearch: str | None = None, backend: str | None = None):
+            if backend == "brave":
+                return [
+                    {"title": "A", "href": "https://Example.com/page/?utm_source=x&fbclid=1"},
+                    {"title": "B", "href": "https://b.example/1"},
+                ]
+            return [
+                {"title": "A dup", "href": "https://example.com/page#frag"},
+                {"title": f"Unique {backend}", "href": f"https://{backend}.example/result"},
+            ]
+
+    monkeypatch.setattr(ddgs, "DDGS", FakeDDGS)
+    service = SearchService(make_config(), TTLCache(), FakeFetcher())
+    rows = await service._ddgs("query", 10)
+    assert len(rows) == 7
+    assert rows[0]["url"] == "https://Example.com/page/?utm_source=x&fbclid=1"
+    assert rows[1]["url"] == "https://b.example/1"
+    assert sum(1 for row in rows if "example.com/page" in row["url"].lower()) == 1
 
 
 async def test_search_bing_rss_parsing(make_config) -> None:
@@ -1132,22 +1339,23 @@ async def test_search_fallback_chain_and_cache(make_config, monkeypatch) -> None
     monkeypatch.setattr(service, "_google", google_ok)
     monkeypatch.setattr(service, "_ddgs", ddgs_ok)
     results = await service.search("hello world", limit=3)
-    assert calls == ["google"]
-    assert results[0]["source"] == "Google"
+    assert calls == ["google", "ddgs"]
+    assert [item["source"] for item in results] == ["Google", "Web", "Bing"]
     await service.search("hello world", limit=3)
-    assert calls == ["google"]
+    assert calls == ["google", "ddgs"]
+    assert len([call for call in fetcher.calls if "bing.com" in call["url"]]) == 1
 
     monkeypatch.setattr(service, "_google", google_fail)
     monkeypatch.setattr(service, "_ddgs", ddgs_ok)
     results = await service.search("second query", limit=3)
-    assert calls == ["google", "google", "ddgs"]
-    assert results[0]["source"] == "Web"
+    assert calls == ["google", "ddgs", "google", "ddgs"]
+    assert [item["source"] for item in results] == ["Web", "Bing"]
 
     monkeypatch.setattr(service, "_ddgs", ddgs_fail)
     results = await service.search("third query", limit=3)
     assert calls[-2:] == ["google", "ddgs"]
     assert results == [{"title": "Bing", "url": "https://bing.example", "snippet": "d", "source": "Bing"}]
-    assert len([call for call in fetcher.calls if "bing.com" in call["url"]]) == 1
+    assert len([call for call in fetcher.calls if "bing.com" in call["url"]]) == 3
 
     async def bing_fail(query: str, limit: int):
         raise ServiceError("bing down", retryable=True)

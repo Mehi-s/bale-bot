@@ -13,7 +13,7 @@ from .cache import TTLCache
 from .config import Config
 from .delivery import Delivery, DeliveryError, safe_rmtree
 from .grid import PAGE_SIZE as GRID_PAGE_SIZE
-from .grid import build_video_grid
+from .grid import build_channel_grid, build_video_grid
 from .http import FetchError, SafeFetcher
 from .quota import QuotaError, QuotaService
 from .services.errors import ServiceError
@@ -381,31 +381,6 @@ class JobManager:
             await self.quota.release_download(user_id=user_id, job_id=str(job["id"]))
             raise
 
-    async def _video_card(self, job: dict[str, Any], video: dict[str, Any], index: int | None = None) -> None:
-        chat_id = int(job["chat_id"])
-        title = str(video.get("title") or "بدون عنوان")
-        channel = str(video.get("channel") or "نامشخص")
-        button = await self._choice(
-            job,
-            "yt_video",
-            {"url": video["url"], "title": title, "channel": channel},
-            "🎚 انتخاب کیفیت",
-            "fmt",
-        )
-        prefix = f"{index}. " if index is not None else ""
-        caption = f"🎬 <b>{esc(prefix + title, 90)}</b>\n👤 {esc(channel, 50)}\n⏱ {format_duration(video.get('duration'))}"
-        if video.get("views") is not None:
-            try:
-                caption += f"\n👁 {int(video['views']):,} بازدید"
-            except (TypeError, ValueError):
-                pass
-        photo = await self._thumbnail(video.get("thumbnail"))
-        keyboard = ikb([[button]])
-        if photo:
-            await self.delivery.send_photo(chat_id, photo, "thumb.jpg", caption, keyboard)
-        else:
-            await self._send(chat_id, caption + f"\n🔗 {esc(video['url'])}", keyboard)
-
     # --- Dispatch --------------------------------------------------------
     async def _dispatch(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         kind = str(job["kind"])
@@ -417,21 +392,15 @@ class JobManager:
     async def _fetch_thumbnails(self, urls: list[str | None]) -> list[bytes | None]:
         return list(await asyncio.gather(*(self._thumbnail(url) for url in urls)))
 
-    async def _do_youtube_search(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
+    async def _send_video_grid(
+        self,
+        job: dict[str, Any],
+        items: list[dict[str, Any]],
+        number_start: int,
+        caption: str,
+        nav_choices: list[tuple[str, dict[str, Any], str]],
+    ) -> None:
         chat_id = int(job["chat_id"])
-        query = str(args.get("query") or "").strip()
-        try:
-            page = max(1, int(args.get("page") or 1))
-        except (TypeError, ValueError):
-            page = 1
-        results = await self.youtube.search_videos(query, GRID_PAGE_SIZE * 3)
-        total_pages = max(1, (len(results) + GRID_PAGE_SIZE - 1) // GRID_PAGE_SIZE)
-        if page > total_pages:
-            raise ServiceError("صفحه موردنظر در نتایج این جستجو وجود ندارد.")
-        start = (page - 1) * GRID_PAGE_SIZE
-        items = results[start : start + GRID_PAGE_SIZE]
-        if not items:
-            raise ServiceError("نتیجه‌ای برای این جستجو پیدا نشد.")
         thumbnails = await self._fetch_thumbnails(
             [
                 video.get("thumbnail")
@@ -443,7 +412,7 @@ class JobManager:
         rows: list[list[dict[str, Any] | None]] = []
         row: list[dict[str, Any] | None] = []
         for offset, video in enumerate(items):
-            number = start + offset + 1
+            number = number_start + offset
             button = await self._choice(
                 job,
                 "yt_video",
@@ -462,60 +431,126 @@ class JobManager:
         if row:
             rows.append(row)
         nav: list[dict[str, Any] | None] = []
-        if page > 1:
-            nav.append(
-                await self._choice(job, "yt_search", {"query": query, "page": page - 1}, "◀️ صفحه قبل", "page")
-            )
-        if page < total_pages:
-            nav.append(
-                await self._choice(job, "yt_search", {"query": query, "page": page + 1}, "صفحه بعد ➡️", "page")
-            )
+        for kind, payload, text in nav_choices:
+            nav.append(await self._choice(job, kind, payload, text, "page"))
         if nav:
             rows.append(nav)
+        await self.delivery.send_photo(chat_id, image, "youtube-results.jpg", caption, ikb(rows))
+
+    async def _do_youtube_search(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
+        query = str(args.get("query") or "").strip()
+        try:
+            page = max(1, int(args.get("page") or 1))
+        except (TypeError, ValueError):
+            page = 1
+        results = await self.youtube.search_videos(query, GRID_PAGE_SIZE * 3)
+        total_pages = max(1, (len(results) + GRID_PAGE_SIZE - 1) // GRID_PAGE_SIZE)
+        if page > total_pages:
+            raise ServiceError("صفحه موردنظر در نتایج این جستجو وجود ندارد.")
+        start = (page - 1) * GRID_PAGE_SIZE
+        items = results[start : start + GRID_PAGE_SIZE]
+        if not items:
+            raise ServiceError("نتیجه‌ای برای این جستجو پیدا نشد.")
+        nav_choices: list[tuple[str, dict[str, Any], str]] = []
+        if page > 1:
+            nav_choices.append(("yt_search", {"query": query, "page": page - 1}, "◀️ صفحه قبل"))
+        if page < total_pages:
+            nav_choices.append(("yt_search", {"query": query, "page": page + 1}, "صفحه بعد ➡️"))
         caption = (
             f"🔎 <b>نتایج ویدیو برای «{esc(query, 70)}»</b>\n"
             f"📄 صفحه {page} از {total_pages} • {len(items)} نتیجه\n"
             "برای دریافت ویدیو، شماره آن را انتخاب کنید."
         )
-        await self.delivery.send_photo(chat_id, image, "youtube-results.jpg", caption, ikb(rows))
+        await self._send_video_grid(job, items, start + 1, caption, nav_choices)
 
     async def _do_youtube_search_page(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         await self._do_youtube_search(job, args, work_dir)
 
     async def _do_youtube_channel_search(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         chat_id = int(job["chat_id"])
-        query = str(args.get("query") or "")
-        limit = max(1, min(10, int(args.get("limit") or 6)))
-        channels = await self.youtube.search_channels(query, limit)
-        await self._send(chat_id, f"📺 <b>کانال‌های پیدا‌شده برای «{esc(query, 70)}»</b>")
-        for channel in channels:
+        query = str(args.get("query") or "").strip()
+        try:
+            page = max(1, int(args.get("page") or 1))
+        except (TypeError, ValueError):
+            page = 1
+        channels = await self.youtube.search_channels(query, GRID_PAGE_SIZE * 3)
+        total_pages = max(1, (len(channels) + GRID_PAGE_SIZE - 1) // GRID_PAGE_SIZE)
+        if page > total_pages:
+            raise ServiceError("صفحه موردنظر در نتایج این جستجو وجود ندارد.")
+        start = (page - 1) * GRID_PAGE_SIZE
+        items = channels[start : start + GRID_PAGE_SIZE]
+        if not items:
+            raise ServiceError("کانالی با این نام پیدا نشد.")
+        thumbnails = await self._fetch_thumbnails([channel.get("thumbnail") for channel in items])
+        image = build_channel_grid(items, thumbnails)
+        rows: list[list[dict[str, Any] | None]] = []
+        row: list[dict[str, Any] | None] = []
+        for offset, channel in enumerate(items):
+            number = start + offset + 1
             button = await self._choice(
                 job,
                 "yt_channel",
                 {"url": channel["url"], "title": channel["title"]},
-                "🎬 ویدیوهای اخیر",
+                f"📺 {number}",
                 "recent",
             )
-            caption = f"📺 <b>{esc(channel['title'], 70)}</b>"
-            if channel.get("subscribers"):
-                caption += f"\n👥 {esc(channel['subscribers'], 40)}"
-            if channel.get("description"):
-                caption += f"\n{esc(channel['description'], 120)}"
-            photo = await self._thumbnail(channel.get("thumbnail"))
-            keyboard = ikb([[button]])
-            if photo:
-                await self.delivery.send_photo(chat_id, photo, "channel.jpg", caption, keyboard)
-            else:
-                await self._send(chat_id, caption, keyboard)
+            row.append(button)
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        nav: list[dict[str, Any] | None] = []
+        if page > 1:
+            nav.append(
+                await self._choice(job, "yt_channel_search", {"query": query, "page": page - 1}, "◀️ صفحه قبل", "page")
+            )
+        if page < total_pages:
+            nav.append(
+                await self._choice(job, "yt_channel_search", {"query": query, "page": page + 1}, "صفحه بعد ➡️", "page")
+            )
+        if nav:
+            rows.append(nav)
+        caption = (
+            f"📺 <b>کانال‌های پیدا‌شده برای «{esc(query, 70)}»</b>\n"
+            f"📄 صفحه {page} از {total_pages} • {len(items)} کانال\n"
+            "برای دیدن ویدیوهای اخیر، شماره کانال را انتخاب کنید."
+        )
+        await self.delivery.send_photo(chat_id, image, "youtube-channels.jpg", caption, ikb(rows))
+
+    async def _do_youtube_channel_search_page(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
+        await self._do_youtube_channel_search(job, args, work_dir)
 
     async def _do_youtube_channel_recent(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
-        chat_id = int(job["chat_id"])
-        channel = str(args.get("channel") or "")
-        limit = max(1, min(15, int(args.get("limit") or await self.db.get_int("max_tg_posts", 10))))
-        data = await self.youtube.channel_recent(channel, limit)
-        await self._send(chat_id, f"🎬 <b>{esc(data['channel'], 70)}</b>\nآخرین ویدیوها ({len(data['videos'])} مورد):")
-        for index, video in enumerate(data["videos"], start=1):
-            await self._video_card(job, video, index)
+        channel = str(args.get("channel") or "").strip()
+        try:
+            page = max(1, int(args.get("page") or 1))
+        except (TypeError, ValueError):
+            page = 1
+        data = await self.youtube.channel_recent(channel, GRID_PAGE_SIZE * 3)
+        videos = data["videos"]
+        total_pages = max(1, (len(videos) + GRID_PAGE_SIZE - 1) // GRID_PAGE_SIZE)
+        if page > total_pages:
+            raise ServiceError("صفحه موردنظر در نتایج این جستجو وجود ندارد.")
+        start = (page - 1) * GRID_PAGE_SIZE
+        items = videos[start : start + GRID_PAGE_SIZE]
+        if not items:
+            raise ServiceError("ویدیوی تازه‌ای در این کانال پیدا نشد یا کانال خصوصی است.")
+        nav_choices: list[tuple[str, dict[str, Any], str]] = []
+        target = {"url": data["url"]}
+        if page > 1:
+            nav_choices.append(("yt_channel", {**target, "page": page - 1}, "◀️ صفحه قبل"))
+        if page < total_pages:
+            nav_choices.append(("yt_channel", {**target, "page": page + 1}, "صفحه بعد ➡️"))
+        caption = (
+            f"🎬 <b>{esc(data['channel'], 70)}</b>\n"
+            f"📄 صفحه {page} از {total_pages} • {len(items)} ویدیو\n"
+            "برای دریافت ویدیو، شماره آن را انتخاب کنید."
+        )
+        await self._send_video_grid(job, items, start + 1, caption, nav_choices)
+
+    async def _do_youtube_channel_recent_page(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
+        await self._do_youtube_channel_recent(job, args, work_dir)
 
     async def _do_youtube_formats(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         chat_id = int(job["chat_id"])
@@ -627,16 +662,21 @@ class JobManager:
         media_failed = False
         for post in data["posts"]:
             link = safe_url(post.get("url"))
-            link_kb = ikb([[url_button("مشاهده پست در تلگرام", link)]])
+            link_kb = ikb([[url_button("مشاهده پست در تلگرام", link)]]) if link else None
             date = format_tehran(post.get("date")) if post.get("date") else "نامشخص"
             text = str(post.get("text") or "").strip()
+            post_caption = f"🗓 {esc(date)}"
             if text:
-                header = f"🗓 {esc(date)}\n\n"
-                await self._send(chat_id, header + esc_multiline(text, 3000), link_kb)
+                post_caption += "\n\n" + esc_multiline(text, 700)
+            else:
+                post_caption += f"\n📢 {esc(data['title'], 50)}"
+            delivered = False
+            blocked = False
             for media in post.get("media") or []:
                 if media.get("type") not in {"photo", "video"}:
                     continue
                 if media_sent >= media_budget:
+                    blocked = True
                     break
                 url = safe_url(media.get("url"))
                 if not url:
@@ -647,37 +687,44 @@ class JobManager:
                 except (FetchError, ServiceError):
                     media_failed = True
                     continue
-                media_sent += 1
                 body = downloaded.path.read_bytes()
-                if media.get("type") == "photo":
-                    ext = IMAGE_EXT.get(downloaded.content_type, "jpg")
-                    caption = f"🖼 تصویر از پست {esc(date)}"
-                    if not text:
-                        caption += f"\n📢 {esc(data['title'], 50)}"
-                    try:
-                        await self.delivery.send_photo(
-                            chat_id, body, f"post-{post['id']}.{ext}", caption,
-                            None if text else link_kb,
-                        )
-                    except DeliveryError as exc:
-                        if not exc.retryable:
-                            media_failed = True
+                if delivered:
+                    if media.get("type") == "photo":
+                        caption = f"🖼 تصویر از پست {esc(date)}"
+                    else:
+                        caption = f"🎬 ویدیو از پست {esc(date)} — {format_bytes(len(body))}"
+                    keyboard = None
                 else:
-                    caption = f"🎬 ویدیو از پست {esc(date)} — {format_bytes(len(body))}"
-                    if not text:
-                        caption += f"\n📢 {esc(data['title'], 50)}"
-                    try:
+                    caption = post_caption
+                    keyboard = link_kb
+                try:
+                    if media.get("type") == "photo":
+                        ext = IMAGE_EXT.get(downloaded.content_type, "jpg")
+                        await self.delivery.send_photo(
+                            chat_id, body, f"post-{post['id']}.{ext}", caption, keyboard
+                        )
+                    else:
                         await self.delivery.api.send_video(
                             chat_id, body, f"post-{post['id']}.mp4", caption=caption,
-                            reply_markup=None if text else link_kb,
+                            reply_markup=keyboard,
                         )
-                    except Exception as exc:  # noqa: BLE001 - convert Bale failures
-                        from .api import BaleError
+                except DeliveryError as exc:
+                    if exc.retryable:
+                        raise
+                    media_failed = True
+                    continue
+                except Exception as exc:  # noqa: BLE001 - convert Bale failures
+                    from .api import BaleError
 
-                        if isinstance(exc, BaleError) and exc.retryable:
-                            raise DeliveryError("ارسال ویدیو در بله ناموفق بود.", retryable=True) from exc
-                        media_failed = True
-            if media_sent >= media_budget:
+                    if isinstance(exc, BaleError) and exc.retryable:
+                        raise DeliveryError("ارسال ویدیو در بله ناموفق بود.", retryable=True) from exc
+                    media_failed = True
+                    continue
+                delivered = True
+                media_sent += 1
+            if not delivered and text:
+                await self._send(chat_id, post_caption, link_kb)
+            if blocked or media_sent >= media_budget:
                 break
         if media_failed:
             await self._send(chat_id, "⚠️ دریافت یا ارسال برخی از رسانه‌های این پست‌ها ممکن نشد.")
@@ -687,7 +734,11 @@ class JobManager:
     async def _do_web_search(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         chat_id = int(job["chat_id"])
         query = str(args.get("query") or "")
-        limit = max(1, min(10, int(args.get("limit") or await self.db.get_int("search_results", 8))))
+        try:
+            requested = int(args.get("limit") or await self.db.get_int("search_results", 8))
+        except (TypeError, ValueError):
+            requested = 8
+        limit = max(8, min(10, requested))
         results = await self.search.search(query, limit)
         lines = [f"🌐 <b>نتایج جستجوی وب برای «{esc(query, 70)}»</b>\n"]
         buttons: list[dict[str, Any] | None] = []
@@ -696,11 +747,12 @@ class JobManager:
             if not url:
                 continue
             safe_href = html.escape(url, quote=True)
-            title = esc(item.get("title") or url, 100)
-            snippet = esc(item.get("snippet") or "", 220)
+            plain_title = " ".join(str(item.get("title") or url).split())
+            title = esc(plain_title, 100)
+            snippet = esc(item.get("snippet") or "", 200)
             lines.append(f"{index}. <a href=\"{safe_href}\">{title}</a>\n{snippet}")
-            if index <= 4:
-                buttons.append(url_button(f"{index}. {item.get('title') or url}", url))
+            if index <= limit:
+                buttons.append(url_button(f"{index}. {plain_title[:38]}", url))
         lines.append("\n🔗 برای باز کردن هر نتیجه روی عنوان یا دکمه‌های زیر بزنید.")
         rows = [[button] for button in buttons]
         await self._send(chat_id, "\n\n".join(lines), ikb(rows) if rows else None)

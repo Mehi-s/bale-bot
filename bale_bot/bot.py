@@ -885,6 +885,18 @@ class Bot:
                 user_id, chat_id, "youtube_search_page",
                 {"query": payload.get("query"), "page": payload.get("page")}, update_id,
             )
+        elif kind == "yt_channel_search" and action == "page":
+            await answer("در حال دریافت صفحه…")
+            await self._enqueue(
+                user_id, chat_id, "youtube_channel_search_page",
+                {"query": payload.get("query"), "page": payload.get("page")}, update_id,
+            )
+        elif kind == "yt_channel" and action == "page":
+            await answer("در حال دریافت صفحه…")
+            await self._enqueue(
+                user_id, chat_id, "youtube_channel_recent_page",
+                {"channel": payload.get("url"), "page": payload.get("page")}, update_id,
+            )
         elif kind == "yt_channel" and action == "recent":
             await answer("در حال دریافت ویدیوهای اخیر…")
             await self._enqueue(user_id, chat_id, "youtube_channel_recent", {"channel": payload.get("url")}, update_id)

@@ -257,7 +257,7 @@ async def test_worker_runs_web_search_job(db, make_config):
     manager, quota, _, delivery = make_manager(db, make_config)
     results = [
         {"title": f"Result {index}", "url": f"https://example.com/{index}", "snippet": f"snippet {index}"}
-        for index in range(1, 6)
+        for index in range(1, 9)
     ] + [{"title": "Bad", "url": "javascript:alert(1)", "snippet": "bad"}]
 
     async def search(query: str, limit: int):
@@ -283,11 +283,36 @@ async def test_worker_runs_web_search_job(db, make_config):
     assert sent["chat_id"] == 510
     assert "hello" in sent["text"]
     assert '<a href="https://example.com/1">Result 1</a>' in sent["text"]
+    assert '<a href="https://example.com/8">Result 8</a>' in sent["text"]
     assert "javascript" not in sent["text"]
     rows = sent["keyboard"]["inline_keyboard"]
-    assert len(rows) == 4
+    assert len(rows) == 8
     assert rows[0][0]["url"] == "https://example.com/1"
     assert rows[0][0]["text"] == "1. Result 1"
+    assert rows[7][0]["text"] == "8. Result 8"
+
+
+async def test_web_search_job_enforces_minimum_eight_results(db, make_config, tmp_path):
+    manager, _, _, delivery = make_manager(db, make_config)
+    requested: list[int] = []
+    results = [
+        {"title": f"Result {index}", "url": f"https://example.com/{index}", "snippet": f"snippet {index}"}
+        for index in range(1, 11)
+    ]
+
+    async def search(query: str, limit: int):
+        requested.append(limit)
+        return results[:limit]
+
+    manager.search.search = search  # type: ignore[method-assign]
+    await db.set_setting("search_results", 2)
+    job = {"id": "jws", "user_id": 515, "chat_id": 515}
+    await manager._do_web_search(job, {"query": "hello", "limit": 2}, tmp_path)
+    assert requested == [8]
+    assert len(delivery.texts[-1]["keyboard"]["inline_keyboard"]) == 8
+
+    await manager._do_web_search(job, {"query": "hello", "limit": 25}, tmp_path)
+    assert requested[-1] == 10
 
 
 async def test_retryable_failure_delays_claim_and_then_succeeds(db, make_config):
@@ -589,7 +614,7 @@ async def test_webpage_preview_and_text_file(db, make_config, tmp_path):
     assert content.startswith("Page <Title>\nhttps://example.com/post\n\nLine one")
 
 
-async def test_telegram_recent_sends_text_photo_video_with_budget(db, make_config, tmp_path):
+async def test_telegram_recent_combines_post_text_with_media(db, make_config, tmp_path):
     manager, quota, fetcher, delivery = make_manager(db, make_config)
     await db.set_setting("max_tg_media", 2)
     posts = [
@@ -630,19 +655,83 @@ async def test_telegram_recent_sends_text_photo_video_with_budget(db, make_confi
     header = delivery.texts[0]
     assert "Demo Channel" in header["text"]
     assert header["keyboard"]["inline_keyboard"][0][0]["url"] == "https://t.me/demo"
-    text_msg = delivery.texts[1]
-    assert "سلام\nخط دوم" in text_msg["text"]
-    assert text_msg["keyboard"]["inline_keyboard"][0][0]["url"] == "https://t.me/demo/11"
 
-    assert delivery.photos and delivery.photos[0]["filename"] == "post-11.jpg"
-    assert delivery.photos[0]["keyboard"] is None
-    assert delivery.api.videos and delivery.api.videos[0]["filename"] == "post-10.mp4"
-    assert delivery.api.videos[0]["reply_markup"]["inline_keyboard"][0][0]["url"] == "https://t.me/demo/10"
+    assert len(delivery.texts) == 2
+    budget_note = delivery.texts[1]
+    assert "سقف رسانه‌های قابل ارسال" in budget_note["text"]
 
-    all_texts = " ".join(item["text"] for item in delivery.texts)
-    assert "should be cut" not in all_texts
-    assert "سقف رسانه‌های قابل ارسال" in all_texts
-    assert any("⚠️" in item["text"] for item in delivery.texts) is False
+    assert len(delivery.photos) == 1
+    photo = delivery.photos[0]
+    assert photo["filename"] == "post-11.jpg"
+    assert "سلام\nخط دوم" in photo["caption"]
+    assert photo["keyboard"]["inline_keyboard"][0][0]["url"] == "https://t.me/demo/11"
+
+    assert len(delivery.api.videos) == 1
+    video = delivery.api.videos[0]
+    assert video["filename"] == "post-10.mp4"
+    assert "Demo Channel" in video["caption"]
+    assert video["reply_markup"]["inline_keyboard"][0][0]["url"] == "https://t.me/demo/10"
+
+    assert "should be cut" not in " ".join(item["text"] for item in delivery.texts)
+    assert not any("⚠️" in item["text"] for item in delivery.texts)
+
+
+async def test_telegram_recent_extra_media_and_text_fallbacks(db, make_config, tmp_path):
+    manager, quota, fetcher, delivery = make_manager(db, make_config)
+    await db.set_setting("max_tg_media", 3)
+    posts = [
+        {
+            "id": "21",
+            "date": "2026-12-25T10:00:00+00:00",
+            "url": "https://t.me/demo/21",
+            "text": "متن پست اول",
+            "media": [
+                {"type": "photo", "url": "https://cdn.example.com/a.jpg", "thumb": None},
+                {"type": "photo", "url": "https://cdn.example.com/b.jpg", "thumb": None},
+            ],
+        },
+        {
+            "id": "20",
+            "date": "2026-12-24T09:00:00+00:00",
+            "url": "https://t.me/demo/20",
+            "text": "متن پست دوم",
+            "media": [{"type": "photo", "url": "https://cdn.example.com/missing.jpg", "thumb": None}],
+        },
+        {
+            "id": "19",
+            "date": "2026-12-23T08:00:00+00:00",
+            "url": "https://t.me/demo/19",
+            "text": "فقط متن",
+            "media": [],
+        },
+    ]
+
+    async def recent_posts(channel_input: str, limit: int):
+        return {"username": "demo", "title": "Demo Channel", "url": "https://t.me/demo", "posts": posts}
+
+    manager.telegram.recent_posts = recent_posts  # type: ignore[method-assign]
+    fetcher.downloads["https://cdn.example.com/a.jpg"] = b"AAA"
+    fetcher.downloads["https://cdn.example.com/b.jpg"] = b"BBB"
+    work_dir = tmp_path / "tg2"
+    work_dir.mkdir()
+    job = {"id": "jt2", "user_id": 706, "chat_id": 706}
+    await manager._do_telegram_recent(job, {"channel": "@demo"}, work_dir)
+
+    assert len(delivery.photos) == 2
+    first, second = delivery.photos
+    assert "متن پست اول" in first["caption"]
+    assert first["keyboard"]["inline_keyboard"][0][0]["url"] == "https://t.me/demo/21"
+    assert "تصویر از پست" in second["caption"]
+    assert "متن پست اول" not in second["caption"]
+    assert second["keyboard"] is None
+
+    texts = [item["text"] for item in delivery.texts]
+    assert any("متن پست دوم" in text for text in texts)
+    fallback = next(item for item in delivery.texts if "متن پست دوم" in item["text"])
+    assert fallback["keyboard"]["inline_keyboard"][0][0]["url"] == "https://t.me/demo/20"
+    assert any("فقط متن" in text for text in texts)
+    assert any("⚠️" in text for text in texts)
+    assert not any("سقف رسانه‌های قابل ارسال" in text for text in texts)
 
 
 async def test_youtube_search_grid_pages_and_navigation(db, make_config, tmp_path):
@@ -720,17 +809,173 @@ async def test_youtube_search_grid_pages_and_navigation(db, make_config, tmp_pat
 
 async def test_youtube_search_page_job_is_not_search_charged(db, make_config):
     manager, quota, _, _ = make_manager(db, make_config)
-    job_id, created = await quota.admit_job(
-        user_id=561,
-        chat_id=561,
-        kind="youtube_search_page",
-        args={"query": "x", "page": 2},
-        lane="metadata",
+    for index, kind in enumerate(
+        ("youtube_search_page", "youtube_channel_recent_page", "youtube_channel_search_page")
+    ):
+        user_id = 561 + index
+        job_id, created = await quota.admit_job(
+            user_id=user_id,
+            chat_id=user_id,
+            kind=kind,
+            args={"query": "x", "page": 2},
+            lane="metadata",
+        )
+        assert created is True
+        assert (await _user(db, user_id))["search_used"] == 0
+        row = await db.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        assert row["search_reserved"] == 0 and row["lane"] == "metadata"
+
+
+async def test_youtube_channel_recent_grid_pages(db, make_config, tmp_path):
+    manager, quota, fetcher, delivery = make_manager(db, make_config)
+    requested: dict[str, int] = {}
+
+    async def channel_recent(channel: str, limit: int):
+        requested["limit"] = limit
+        return {
+            "channel": "My Channel",
+            "url": "https://www.youtube.com/@mychan/videos",
+            "videos": [
+                {
+                    "id": f"vid{index:08d}",
+                    "title": f"Video {index}",
+                    "url": f"https://www.youtube.com/watch?v=vid{index:08d}",
+                    "channel": "My Channel",
+                    "duration": 30 + index,
+                    "views": index * 1000,
+                    "thumbnail": f"https://img.example.com/{index}.jpg",
+                }
+                for index in range(1, 21)
+            ],
+        }
+
+    manager.youtube.channel_recent = channel_recent  # type: ignore[method-assign]
+    job = {"id": "jcr", "user_id": 580, "chat_id": 580}
+
+    await manager._do_youtube_channel_recent(job, {"channel": "@mychan"}, tmp_path)
+    assert requested["limit"] == 24
+    assert len(delivery.photos) == 1
+    photo = delivery.photos[0]
+    assert photo["photo"][:2] == b"\xff\xd8"
+    assert "My Channel" in photo["caption"] and "صفحه 1 از 3" in photo["caption"]
+    rows = photo["keyboard"]["inline_keyboard"]
+    assert [len(row) for row in rows] == [2, 2, 2, 2, 1]
+    assert rows[0][0]["text"] == "▶️ 1" and rows[3][1]["text"] == "▶️ 8"
+    assert rows[4][0]["text"] == "صفحه بعد ➡️"
+    next_choice = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows[4][0]["callback_data"].split(":")[1],)
     )
-    assert created is True
-    assert (await _user(db, 561))["search_used"] == 0
-    row = await db.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
-    assert row["search_reserved"] == 0 and row["lane"] == "metadata"
+    assert next_choice["kind"] == "yt_channel"
+    assert json.loads(next_choice["payload"]) == {
+        "url": "https://www.youtube.com/@mychan/videos",
+        "page": 2,
+    }
+    first_choice = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows[0][0]["callback_data"].split(":")[1],)
+    )
+    assert first_choice["kind"] == "yt_video"
+
+    delivery.photos.clear()
+    await manager._do_youtube_channel_recent_page(
+        job, {"channel": "https://www.youtube.com/@mychan/videos", "page": 2}, tmp_path
+    )
+    page2 = delivery.photos[-1]
+    assert "صفحه 2 از 3" in page2["caption"]
+    rows2 = page2["keyboard"]["inline_keyboard"]
+    assert [len(row) for row in rows2] == [2, 2, 2, 2, 2]
+    assert rows2[0][0]["text"] == "▶️ 9" and rows2[3][1]["text"] == "▶️ 16"
+    assert [button["text"] for button in rows2[4]] == ["◀️ صفحه قبل", "صفحه بعد ➡️"]
+    back_choice = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows2[4][0]["callback_data"].split(":")[1],)
+    )
+    assert back_choice["kind"] == "yt_channel"
+    assert json.loads(back_choice["payload"]) == {
+        "url": "https://www.youtube.com/@mychan/videos",
+        "page": 1,
+    }
+
+    delivery.photos.clear()
+    await manager._do_youtube_channel_recent(job, {"channel": "@mychan", "page": 3}, tmp_path)
+    page3 = delivery.photos[-1]
+    assert "صفحه 3 از 3" in page3["caption"]
+    rows3 = page3["keyboard"]["inline_keyboard"]
+    assert [len(row) for row in rows3] == [2, 2, 1]
+    assert [button["text"] for button in rows3[2]] == ["◀️ صفحه قبل"]
+
+    with pytest.raises(ServiceError, match="صفحه موردنظر"):
+        await manager._do_youtube_channel_recent(job, {"channel": "@mychan", "page": 4}, tmp_path)
+
+
+async def test_youtube_channel_search_grid_pages(db, make_config, tmp_path):
+    manager, quota, fetcher, delivery = make_manager(db, make_config)
+    requested: dict[str, int] = {}
+
+    async def search_channels(query: str, limit: int):
+        requested["limit"] = limit
+        return [
+            {
+                "id": f"UC{index:023d}",
+                "title": f"Channel {index}",
+                "url": f"https://www.youtube.com/channel/UC{index:023d}/videos",
+                "subscribers": f"{index}K subscribers",
+                "videos": f"{index * 10} videos",
+                "description": f"About {index}",
+                "thumbnail": f"https://yt3.example.com/{index}.jpg",
+            }
+            for index in range(1, 21)
+        ]
+
+    manager.youtube.search_channels = search_channels  # type: ignore[method-assign]
+    job = {"id": "jcs", "user_id": 581, "chat_id": 581}
+
+    await manager._do_youtube_channel_search(job, {"query": "tech"}, tmp_path)
+    assert requested["limit"] == 24
+    assert len(delivery.photos) == 1
+    photo = delivery.photos[0]
+    assert photo["photo"][:2] == b"\xff\xd8"
+    assert "tech" in photo["caption"] and "صفحه 1 از 3" in photo["caption"]
+    rows = photo["keyboard"]["inline_keyboard"]
+    assert [len(row) for row in rows] == [2, 2, 2, 2, 1]
+    assert rows[0][0]["text"] == "📺 1" and rows[3][1]["text"] == "📺 8"
+    assert rows[4][0]["text"] == "صفحه بعد ➡️"
+    first_choice = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows[0][0]["callback_data"].split(":")[1],)
+    )
+    assert first_choice["kind"] == "yt_channel"
+    assert json.loads(first_choice["payload"]) == {
+        "url": "https://www.youtube.com/channel/UC00000000000000000000001/videos",
+        "title": "Channel 1",
+    }
+    next_choice = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows[4][0]["callback_data"].split(":")[1],)
+    )
+    assert next_choice["kind"] == "yt_channel_search"
+    assert json.loads(next_choice["payload"]) == {"query": "tech", "page": 2}
+
+    delivery.photos.clear()
+    await manager._do_youtube_channel_search_page(job, {"query": "tech", "page": 2}, tmp_path)
+    page2 = delivery.photos[-1]
+    assert "صفحه 2 از 3" in page2["caption"]
+    rows2 = page2["keyboard"]["inline_keyboard"]
+    assert [len(row) for row in rows2] == [2, 2, 2, 2, 2]
+    assert rows2[0][0]["text"] == "📺 9" and rows2[3][1]["text"] == "📺 16"
+    assert [button["text"] for button in rows2[4]] == ["◀️ صفحه قبل", "صفحه بعد ➡️"]
+    back_choice = await db.fetchone(
+        "SELECT * FROM choices WHERE id=?", (rows2[4][0]["callback_data"].split(":")[1],)
+    )
+    assert back_choice["kind"] == "yt_channel_search"
+    assert json.loads(back_choice["payload"]) == {"query": "tech", "page": 1}
+
+    delivery.photos.clear()
+    await manager._do_youtube_channel_search(job, {"query": "tech", "page": 3}, tmp_path)
+    page3 = delivery.photos[-1]
+    assert "صفحه 3 از 3" in page3["caption"]
+    rows3 = page3["keyboard"]["inline_keyboard"]
+    assert [len(row) for row in rows3] == [2, 2, 1]
+    assert [button["text"] for button in rows3[2]] == ["◀️ صفحه قبل"]
+
+    with pytest.raises(ServiceError, match="صفحه موردنظر"):
+        await manager._do_youtube_channel_search(job, {"query": "tech", "page": 4}, tmp_path)
 
 
 async def test_github_releases_compact_list_and_detail(db, make_config):

@@ -64,6 +64,11 @@ try:
 except Exception:  # pragma: no cover - optional shaping support
     _RESHAPER = None
 
+try:
+    from bidi.algorithm import get_display as _get_display
+except Exception:  # pragma: no cover - optional bidi support
+    _get_display = None
+
 
 def _find_font(candidates: tuple[str, ...]) -> str | None:
     for candidate in candidates:
@@ -103,6 +108,11 @@ def _visual(text: str, unicode_ok: bool) -> str:
     if not _RTL_RE.search(text):
         return text
     shaped = _RESHAPER.reshape(text) if _RESHAPER is not None else text
+    if _get_display is not None:
+        try:
+            return _get_display(shaped).strip()
+        except Exception:  # pragma: no cover - fallback below
+            pass
     parts = [piece for piece in _RTL_SPLIT_RE.split(shaped) if piece]
     ordered: list[str] = []
     for piece in reversed(parts):
@@ -318,6 +328,83 @@ def build_video_grid(videos: list[dict[str, Any]], thumbnails: list[bytes | None
             remaining = max(40.0, text_x + text_width - meta_x)
             channel_text = _fit(draw, channel, meta_font, remaining, meta_unicode)
             draw.text((meta_x, meta_y), _visual(channel_text, meta_unicode), font=meta_font, fill=TEXT_MUTED)
+
+    buffer = io.BytesIO()
+    canvas.save(buffer, format="JPEG", quality=82, optimize=True)
+    return buffer.getvalue()
+
+
+def build_channel_grid(channels: list[dict[str, Any]], thumbnails: list[bytes | None]) -> bytes:
+    if not channels:
+        raise ValueError("channels list is empty")
+    items = channels[:PAGE_SIZE]
+    thumbs = list(thumbnails[: len(items)]) + [None] * max(0, len(items) - len(thumbnails))
+    rows = max(1, math.ceil(len(items) / GRID_COLUMNS))
+    width = GRID_COLUMNS * CELL_WIDTH + 2 * MARGIN + (GRID_COLUMNS - 1) * GAP
+    height = rows * CELL_HEIGHT + 2 * MARGIN + (rows - 1) * GAP
+    canvas = Image.new("RGB", (width, height), BG)
+    draw = ImageDraw.Draw(canvas)
+
+    title_font, title_unicode = _load_font(True, 20)
+    meta_font, meta_unicode = _load_font(False, 15)
+    index_font, index_unicode = _load_font(True, 17)
+    avatar_size = 150
+    avatar_mask = Image.new("L", (avatar_size, avatar_size), 0)
+    ImageDraw.Draw(avatar_mask).ellipse((0, 0, avatar_size - 1, avatar_size - 1), fill=255)
+
+    for position, channel in enumerate(items):
+        row, column = divmod(position, GRID_COLUMNS)
+        x = MARGIN + column * (CELL_WIDTH + GAP)
+        y = MARGIN + row * (CELL_HEIGHT + GAP)
+        draw.rounded_rectangle((x, y, x + CELL_WIDTH - 1, y + CELL_HEIGHT - 1), radius=RADIUS, fill=(24, 24, 24))
+
+        avatar = _thumbnail_image(thumbs[position], avatar_size, avatar_size)
+        avatar_x = x + (CELL_WIDTH - avatar_size) // 2
+        avatar_y = y + (THUMB_HEIGHT - avatar_size) // 2
+        canvas.paste(avatar, (avatar_x, avatar_y), avatar_mask)
+        draw.ellipse(
+            (avatar_x, avatar_y, avatar_x + avatar_size - 1, avatar_y + avatar_size - 1),
+            outline=ACCENT,
+            width=2,
+        )
+        _badge(
+            draw,
+            (x + 10, y + 10, x + 44, y + 40),
+            str(position + 1),
+            index_font,
+            fill=ACCENT,
+            unicode_ok=index_unicode,
+        )
+
+        text_x = x + 12
+        text_width = CELL_WIDTH - 24
+        title_y = y + THUMB_HEIGHT + 10
+        title_lines = _wrap(
+            draw,
+            str(channel.get("title") or "بدون عنوان"),
+            title_font,
+            text_width,
+            2,
+            title_unicode,
+        )
+        for line_index, line in enumerate(title_lines):
+            draw.text(
+                (text_x, title_y + line_index * TITLE_LINE_HEIGHT),
+                _visual(line, title_unicode),
+                font=title_font,
+                fill=TEXT_MAIN,
+            )
+
+        meta_y = title_y + TITLE_LINE_HEIGHT * 2 + 8
+        parts = [
+            str(channel.get("subscribers") or "").strip(),
+            str(channel.get("videos") or "").strip(),
+        ]
+        meta = " • ".join(part for part in parts if part)
+        if not meta:
+            meta = str(channel.get("description") or "").strip() or "کانال یوتیوب"
+        meta_text = _fit(draw, meta, meta_font, text_width, meta_unicode)
+        draw.text((text_x, meta_y), _visual(meta_text, meta_unicode), font=meta_font, fill=TEXT_MUTED)
 
     buffer = io.BytesIO()
     canvas.save(buffer, format="JPEG", quality=82, optimize=True)
