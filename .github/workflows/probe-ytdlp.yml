@@ -36,16 +36,42 @@ jobs:
           from bale_bot.http import SafeFetcher
 
           def extract_json(html, name):
-              m = re.search(r'(?:var |window\["' + re.escape(name) + r'"\]\s*=\s*)(\{.+?\});</script>', html, re.DOTALL)
-              if not m:
-                  m = re.search(r'(?:var |window\["' + re.escape(name) + r'"\]\s*=\s*)(\{.+?\});', html, re.DOTALL)
-              if not m:
+              idx = html.find(name)
+              if idx < 0:
                   return None
-              try:
-                  return json.loads(m.group(1))
-              except Exception as e:
-                  print("jsonfail", name, str(e)[:60], "len", len(m.group(1)))
+              print("snippet", name, repr(html[max(0, idx-30):idx+60]))
+              eq = html.find("=", idx + len(name))
+              if eq < 0:
                   return None
+              start = html.find("{", eq)
+              if start < 0:
+                  return None
+              depth = 0
+              in_str = False
+              esc = False
+              for pos in range(start, len(html)):
+                  ch = html[pos]
+                  if in_str:
+                      if esc:
+                          esc = False
+                      elif ch == "\\":
+                          esc = True
+                      elif ch == '"':
+                          in_str = False
+                      continue
+                  if ch == '"':
+                      in_str = True
+                  elif ch == "{":
+                      depth += 1
+                  elif ch == "}":
+                      depth -= 1
+                      if depth == 0:
+                          try:
+                              return json.loads(html[start:pos+1])
+                          except Exception as e:
+                              print("jsonfail", name, str(e)[:60], "len", pos-start)
+                              return None
+              return None
 
           async def main():
               async with SafeFetcher(timeout=20) as fetcher:
