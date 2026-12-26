@@ -120,7 +120,7 @@ jobs:
           backup_branch: state-backups
           backup_required: "true"
           payment_provider_token: ${{ secrets.PAYMENT_PROVIDER_TOKEN }}
-          github_service_token: ${{ secrets.GITHUB_SERVICE_TOKEN }}
+          github_service_token: ${{ secrets.BOT_GITHUB_TOKEN }}
           google_api_key: ${{ secrets.GOOGLE_API_KEY }}
           google_cse_id: ${{ secrets.GOOGLE_CSE_ID }}
           youtube_proxy: ${{ secrets.YOUTUBE_PROXY }}
@@ -143,7 +143,7 @@ jobs:
           backup_branch: state-backups
           backup_required: "true"
           payment_provider_token: ${{ secrets.PAYMENT_PROVIDER_TOKEN }}
-          github_service_token: ${{ secrets.GITHUB_SERVICE_TOKEN }}
+          github_service_token: ${{ secrets.BOT_GITHUB_TOKEN }}
           google_api_key: ${{ secrets.GOOGLE_API_KEY }}
           google_cse_id: ${{ secrets.GOOGLE_CSE_ID }}
           youtube_proxy: ${{ secrets.YOUTUBE_PROXY }}
@@ -166,7 +166,7 @@ jobs:
           backup_branch: state-backups
           backup_required: "true"
           payment_provider_token: ${{ secrets.PAYMENT_PROVIDER_TOKEN }}
-          github_service_token: ${{ secrets.GITHUB_SERVICE_TOKEN }}
+          github_service_token: ${{ secrets.BOT_GITHUB_TOKEN }}
           google_api_key: ${{ secrets.GOOGLE_API_KEY }}
           google_cse_id: ${{ secrets.GOOGLE_CSE_ID }}
           youtube_proxy: ${{ secrets.YOUTUBE_PROXY }}
@@ -189,7 +189,7 @@ jobs:
           backup_branch: state-backups
           backup_required: "true"
           payment_provider_token: ${{ secrets.PAYMENT_PROVIDER_TOKEN }}
-          github_service_token: ${{ secrets.GITHUB_SERVICE_TOKEN }}
+          github_service_token: ${{ secrets.BOT_GITHUB_TOKEN }}
           google_api_key: ${{ secrets.GOOGLE_API_KEY }}
           google_cse_id: ${{ secrets.GOOGLE_CSE_ID }}
           youtube_proxy: ${{ secrets.YOUTUBE_PROXY }}
@@ -212,7 +212,7 @@ jobs:
           backup_branch: state-backups
           backup_required: "true"
           payment_provider_token: ${{ secrets.PAYMENT_PROVIDER_TOKEN }}
-          github_service_token: ${{ secrets.GITHUB_SERVICE_TOKEN }}
+          github_service_token: ${{ secrets.BOT_GITHUB_TOKEN }}
           google_api_key: ${{ secrets.GOOGLE_API_KEY }}
           google_cse_id: ${{ secrets.GOOGLE_CSE_ID }}
           youtube_proxy: ${{ secrets.YOUTUBE_PROXY }}
@@ -235,7 +235,7 @@ jobs:
           backup_branch: state-backups
           backup_required: "true"
           payment_provider_token: ${{ secrets.PAYMENT_PROVIDER_TOKEN }}
-          github_service_token: ${{ secrets.GITHUB_SERVICE_TOKEN }}
+          github_service_token: ${{ secrets.BOT_GITHUB_TOKEN }}
           google_api_key: ${{ secrets.GOOGLE_API_KEY }}
           google_cse_id: ${{ secrets.GOOGLE_CSE_ID }}
           youtube_proxy: ${{ secrets.YOUTUBE_PROXY }}
@@ -258,7 +258,7 @@ jobs:
           backup_branch: state-backups
           backup_required: "true"
           payment_provider_token: ${{ secrets.PAYMENT_PROVIDER_TOKEN }}
-          github_service_token: ${{ secrets.GITHUB_SERVICE_TOKEN }}
+          github_service_token: ${{ secrets.BOT_GITHUB_TOKEN }}
           google_api_key: ${{ secrets.GOOGLE_API_KEY }}
           google_cse_id: ${{ secrets.GOOGLE_CSE_ID }}
           youtube_proxy: ${{ secrets.YOUTUBE_PROXY }}

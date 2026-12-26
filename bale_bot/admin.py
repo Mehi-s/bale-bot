@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import secrets
 import sqlite3
+import tempfile
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from .ads import AdService
@@ -17,6 +20,13 @@ from .delivery import Delivery, DeliveryError
 from .jobs import JobManager, ikb
 from .payments import PaymentService
 from .quota import QuotaService, tehran_day_start
+from .services.errors import ServiceError
+from .services.github import (
+    ADMIN_FILE_MAX_BYTES,
+    normalize_repo_path,
+    validate_branch,
+    validate_secret_name,
+)
 from .storage import SETTING_DEFAULTS, Database
 from .util import (
     TEHRAN,
@@ -80,6 +90,8 @@ SETTING_BOUNDS: dict[str, tuple[int, int]] = {
 QUALITY_CHOICES = {"144", "240", "360", "480", "720", "1080", "1440", "2160"}
 OWNER_ONLY = {"admins", "aadd", "adminadd", "asetrole", "arm", "backup", "bnow", "bsnaps"}
 SUPPORT_ACTIONS = {"home", "dash", "exit", "tickets", "tview", "treply"}
+GH_CONTENT_SESSIONS = {"adm_gh_new_content", "adm_gh_edit", "adm_gh_sec_value"}
+GH_WORKFLOW_ACTIVE_STATES = {"queued", "in_progress", "waiting", "pending", "requested"}
 ITEMS_PER_PAGE = 8
 
 
@@ -119,6 +131,7 @@ class AdminPanel:
         self.backups = backups
         self.payments = payments
         self.manager = manager
+        self.github = getattr(manager, "github", None)
         self.ads = ads
         self.broadcasts = broadcasts
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -171,7 +184,7 @@ class AdminPanel:
         if role == "support" and action not in SUPPORT_ACTIONS:
             await answer("این بخش برای نقش پشتیبان در دسترس نیست.", alert=True)
             return
-        if action in OWNER_ONLY and role != "owner":
+        if (action in OWNER_ONLY or action.startswith("gh")) and role != "owner":
             await answer("این عملیات فقط برای مالک ربات مجاز است.", alert=True)
             return
         await answer()
@@ -192,11 +205,20 @@ class AdminPanel:
         answer: Any,
         role: str | None,
     ) -> None:
-        if role != "owner":
-            await answer("بازگردانی پایگاه داده فقط برای مالک ربات مجاز است.", alert=True)
-            return
-        if choice.get("kind") != "adm_restore":
+        kind = choice.get("kind")
+        if kind not in {"adm_restore", "adm_gh"}:
             await answer("گزینه نامعتبر است.", alert=True)
+            return
+        if role != "owner":
+            message = (
+                "بازگردانی پایگاه داده فقط برای مالک ربات مجاز است."
+                if kind == "adm_restore"
+                else "مدیریت گیت‌هاب فقط برای مالک ربات مجاز است."
+            )
+            await answer(message, alert=True)
+            return
+        if kind == "adm_gh":
+            await self._handle_gh_choice(choice, action, user_id, chat_id, answer)
             return
         name = str(choice.get("payload", {}).get("name") or "")
         if not name:
@@ -233,8 +255,21 @@ class AdminPanel:
             return
         action = str(session.get("action") or "")
         payload = session.get("payload") or {}
-        text = str(message.get("text") or "").strip()
-        if text.startswith("/"):
+        raw_text = str(message.get("text") or "")
+        text = raw_text.strip()
+        if action.startswith("adm_gh") and role != "owner":
+            await self.db.clear_session(user_id, chat_id)
+            return
+        if action in GH_CONTENT_SESSIONS:
+            if text.lower() == "/cancel":
+                await self.db.clear_session(user_id, chat_id)
+                await self._send(
+                    chat_id,
+                    "عملیات لغو شد.",
+                    ikb([[{"text": "🔙 بازگشت به گیت‌هاب", "callback_data": "adm:gh"}]]),
+                )
+                return
+        elif text.startswith("/"):
             await self.db.clear_session(user_id, chat_id)
             if text.startswith("/admin"):
                 await self._show_home(user_id, chat_id, role)
@@ -267,6 +302,18 @@ class AdminPanel:
                 await self._session_setting(user_id, chat_id, payload, text)
             elif action == "adm_admin_add":
                 await self._session_admin_add(user_id, chat_id, text)
+            elif action == "adm_gh_new_path":
+                await self._session_gh_new_path(user_id, chat_id, payload, text)
+            elif action == "adm_gh_new_content":
+                await self._session_gh_new_content(user_id, chat_id, payload, message)
+            elif action == "adm_gh_edit":
+                await self._session_gh_edit(user_id, chat_id, payload, message)
+            elif action == "adm_gh_run":
+                await self._session_gh_run(user_id, chat_id, payload, text)
+            elif action == "adm_gh_sec_name":
+                await self._session_gh_sec_name(user_id, chat_id, text)
+            elif action == "adm_gh_sec_value":
+                await self._session_gh_sec_value(user_id, chat_id, payload, message, raw_text)
             else:
                 await self.db.clear_session(user_id, chat_id)
                 await self._send(chat_id, "جلسه نامعتبر بود. از /admin دوباره شروع کنید.")
@@ -279,6 +326,10 @@ class AdminPanel:
     async def _dispatch_callback(
         self, action: str, args: list[str], user_id: int, chat_id: int, role: str, message_id: int
     ) -> None:
+        if action.startswith("gh"):
+            await self.db.clear_session(user_id, chat_id)
+            await self._dispatch_github_callback(action, args, user_id, chat_id)
+            return
         if action in {"home", "dash"}:
             await self._show_home(user_id, chat_id, role)
         elif action == "exit":
@@ -659,7 +710,8 @@ class AdminPanel:
                 [{"text": "🗂 لاگ", "callback_data": "adm:audit"}, {"text": "💾 پشتیبان‌گیری", "callback_data": "adm:backup"}],
             ]
             if role == "owner":
-                rows.append([{"text": "👮 مدیران", "callback_data": "adm:admins"}, {"text": "🔄 بروزرسانی", "callback_data": "adm:home"}])
+                rows.append([{"text": "👮 مدیران", "callback_data": "adm:admins"}, {"text": "🐙 گیت‌هاب", "callback_data": "adm:gh"}])
+                rows.append([{"text": "🔄 بروزرسانی", "callback_data": "adm:home"}])
             else:
                 rows.append([{"text": "🔄 بروزرسانی", "callback_data": "adm:home"}])
             rows.append([{"text": "🏠 خروج از پنل", "callback_data": "adm:exit"}])
@@ -1610,3 +1662,1025 @@ class AdminPanel:
         await self.db.audit(user_id, "admin.role.add", str(target), role=new_role)
         await self._send(chat_id, f"✅ کاربر <code>{target}</code> با نقش «{ROLE_LABELS[new_role]}» افزوده شد.")
         await self._admins_list(chat_id)
+
+    # --- GitHub repo / Actions / Secrets ---------------------------------
+    def _gh_service(self) -> Any | None:
+        return self.github
+
+    async def _gh_button(
+        self,
+        user_id: int,
+        chat_id: int,
+        text: str,
+        payload: dict[str, Any],
+        action: str,
+        *,
+        ttl: float = 3600,
+    ) -> dict[str, Any]:
+        token = await self.db.add_choice(user_id, chat_id, "adm_gh", payload, ttl=ttl)
+        return {"text": _short(text, 60), "callback_data": f"c:{token}:{action}"}
+
+    async def _gh_back_dir_buttons(
+        self, user_id: int, chat_id: int, path: str
+    ) -> list[list[dict[str, Any] | None]]:
+        parent = path.rsplit("/", 1)[0] if "/" in path else ""
+        label = f"📂 {_short('/' + parent, 30)}" if parent else "🏠 ریشه مخزن"
+        dir_btn = await self._gh_button(
+            user_id, chat_id, label, {"op": "dir", "path": parent}, "open"
+        )
+        return [[dir_btn, {"text": "🐙 گیت‌هاب", "callback_data": "adm:gh"}]]
+
+    async def _dispatch_github_callback(
+        self, action: str, args: list[str], user_id: int, chat_id: int
+    ) -> None:
+        page = int(args[0]) if args and args[0].isdigit() else 0
+        if action == "gh":
+            await self._github_panel(chat_id)
+        elif action == "ghrepo":
+            await self._gh_show_dir(user_id, chat_id, "", page)
+        elif action == "ghws":
+            await self._gh_workflows(user_id, chat_id, page)
+        elif action == "ghw":
+            if not args or not args[0].isdigit():
+                await self._send(chat_id, "شناسه workflow نامعتبر است.")
+                return
+            await self._gh_show_workflow(user_id, chat_id, int(args[0]))
+        elif action == "ghsec":
+            await self._gh_secrets(user_id, chat_id, page)
+        elif action == "ghsecadd":
+            await self._gh_start_secret_add(user_id, chat_id)
+        else:
+            await self._send(chat_id, "عملیات ناشناخته است.")
+
+    async def _github_panel(self, chat_id: int) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self._send(
+                chat_id,
+                "⚠️ سرویس گیت‌هاب در دسترس نیست.",
+                ikb([[{"text": "🔙 بازگشت", "callback_data": "adm:home"}]]),
+            )
+            return
+        status = gh.admin_status() if hasattr(gh, "admin_status") else {}
+        status = status if isinstance(status, dict) else {}
+        repo = str(status.get("repo") or getattr(self.config, "backup_repository", "") or "")
+        token_ok = bool(status.get("token"))
+        secrets_ok = bool(status.get("secrets_token"))
+        lines = [
+            "🐙 <b>مدیریت مخزن و اکشن‌های گیت‌هاب</b>\n",
+            f"مخزن: <code>{esc(repo, 80) if repo else 'پیکربندی نشده'}</code>",
+            f"توکن مدیریت مخزن و اکشن‌ها: {'✅ ثبت شده' if token_ok else '⚠️ ثبت نشده'}",
+            f"توکن مدیریت سکرت‌ها: {'✅ ثبت شده' if secrets_ok else '⚠️ ثبت نشده'}",
+        ]
+        if not repo:
+            lines.append("\n⚠️ ابتدا STATE_BACKUP_REPOSITORY را برای مخزن مقصد تنظیم کنید.")
+        elif not token_ok:
+            lines.append(
+                "\nبرای ویرایش فایل‌ها، اجرای workflowها و مدیریت سکرت‌ها، سکرت "
+                "<code>BOT_GITHUB_TOKEN</code> را با دسترسی نوشتن مخزن، Actions، Workflows و Secrets تنظیم کنید."
+            )
+        elif not secrets_ok:
+            lines.append("\nمدیریت سکرت‌ها به سکرت <code>BOT_GITHUB_TOKEN</code> با دسترسی Secrets نیاز دارد.")
+        rows = [
+            [
+                {"text": "📦 فایل‌های مخزن", "callback_data": "adm:ghrepo"},
+                {"text": "⚙️ اکشن‌ها", "callback_data": "adm:ghws:0"},
+            ],
+            [{"text": "🔑 سکرت‌ها", "callback_data": "adm:ghsec:0"}],
+            [
+                {"text": "🔄 بروزرسانی", "callback_data": "adm:gh"},
+                {"text": "🔙 بازگشت", "callback_data": "adm:home"},
+            ],
+        ]
+        await self._send(chat_id, "\n".join(lines), ikb(rows))
+
+    async def _gh_show_dir(self, user_id: int, chat_id: int, path: str, page: int = 0) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        safe_path = (path or "").strip("/")
+        try:
+            entries = await gh.admin_list_dir(safe_path)
+        except ServiceError as exc:
+            await self._send(
+                chat_id,
+                f"⚠️ {esc(exc.message, 400)}",
+                ikb([[{"text": "🔄 تلاش دوباره", "callback_data": "adm:ghrepo:0"}, {"text": "🔙 بازگشت", "callback_data": "adm:gh"}]]),
+            )
+            return
+        entries = [entry for entry in entries if isinstance(entry, dict) and entry.get("name")]
+        total = len(entries)
+        pages = max(1, (total + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
+        page = max(0, min(page, pages - 1))
+        chunk = entries[page * ITEMS_PER_PAGE : (page + 1) * ITEMS_PER_PAGE]
+        display_path = "/" + safe_path if safe_path else "/"
+        lines = [
+            "📦 <b>فایل‌های مخزن</b>\n",
+            f"مسیر: <code>{esc(display_path, 160)}</code>",
+            f"تعداد موارد: {total}",
+        ]
+        if not entries:
+            lines.append("\nاین پوشه خالی است.")
+        rows: list[list[dict[str, Any] | None]] = []
+        for entry in chunk:
+            is_dir = entry.get("type") == "dir"
+            icon = "📁" if is_dir else ("⚙️" if str(entry.get("path") or "").startswith(".github/workflows/") else "📄")
+            size_text = "" if is_dir else f" • {format_bytes(entry.get('size'))}"
+            lines.append(f"{icon} <code>{esc(entry.get('name'), 60)}</code>{size_text}")
+            op = "dir" if is_dir else "file"
+            button = await self._gh_button(
+                user_id,
+                chat_id,
+                f"{icon} {entry.get('name')}",
+                {"op": op, "path": str(entry.get("path") or "")},
+                "open",
+            )
+            rows.append([button])
+        nav: list[dict[str, Any] | None] = []
+        if page > 0:
+            nav.append(
+                await self._gh_button(
+                    user_id,
+                    chat_id,
+                    "⬅️ صفحه قبل",
+                    {"op": "dir", "path": safe_path, "page": page - 1},
+                    "open",
+                )
+            )
+        if page + 1 < pages:
+            nav.append(
+                await self._gh_button(
+                    user_id,
+                    chat_id,
+                    "صفحه بعد ➡️",
+                    {"op": "dir", "path": safe_path, "page": page + 1},
+                    "open",
+                )
+            )
+        if nav:
+            rows.append(nav)
+        rows.append(
+            [
+                await self._gh_button(
+                    user_id, chat_id, "📄 فایل جدید", {"op": "new", "dir": safe_path}, "new"
+                ),
+                await self._gh_button(
+                    user_id,
+                    chat_id,
+                    "🔄 بروزرسانی",
+                    {"op": "dir", "path": safe_path, "page": page},
+                    "open",
+                ),
+            ]
+        )
+        if safe_path:
+            parent = safe_path.rsplit("/", 1)[0] if "/" in safe_path else ""
+            rows.append(
+                [
+                    await self._gh_button(
+                        user_id, chat_id, "⬆️ پوشه والد", {"op": "dir", "path": parent}, "open"
+                    ),
+                    {"text": "🏠 ریشه", "callback_data": "adm:ghrepo:0"},
+                ]
+            )
+        else:
+            rows.append([{"text": "🏠 ریشه", "callback_data": "adm:ghrepo:0"}])
+        rows.append([{"text": "🔙 بازگشت", "callback_data": "adm:gh"}])
+        await self._send(chat_id, "\n".join(lines)[:3900], ikb(rows))
+
+    async def _gh_show_file(self, user_id: int, chat_id: int, path: str) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        try:
+            file = await gh.admin_get_file(path)
+        except ServiceError as exc:
+            if exc.code == "is_dir":
+                await self._gh_show_dir(user_id, chat_id, path, 0)
+                return
+            await self._send(
+                chat_id,
+                f"⚠️ {esc(exc.message, 400)}",
+                ikb([[{"text": "📦 فایل‌های مخزن", "callback_data": "adm:ghrepo"}, {"text": "🔙 بازگشت", "callback_data": "adm:gh"}]]),
+            )
+            return
+        content = str(file.get("content") or "")
+        preview = content[:500] if content else "(خالی)"
+        lines = [
+            "📄 <b>جزئیات فایل</b>\n",
+            f"مسیر: <code>{esc(file.get('path') or path, 160)}</code>",
+            f"حجم: {format_bytes(file.get('size'))} • شناسه: <code>{esc(str(file.get('sha') or '')[:12], 12)}</code>",
+            "\n<b>پیش‌نمایش:</b>",
+            f"<code>{esc(preview, 500)}</code>",
+        ]
+        if len(content) > 500:
+            lines.append("… (نمایش بخشی از محتوا)")
+        rows = [
+            [
+                await self._gh_button(
+                    user_id, chat_id, "✏️ ویرایش فایل", {"op": "file", "path": file.get("path") or path}, "edit"
+                ),
+                await self._gh_button(
+                    user_id, chat_id, "🗑 حذف فایل", {"op": "file", "path": file.get("path") or path}, "del"
+                ),
+            ],
+            [
+                await self._gh_button(
+                    user_id,
+                    chat_id,
+                    "🔄 بروزرسانی",
+                    {"op": "file", "path": file.get("path") or path},
+                    "open",
+                )
+            ],
+        ]
+        rows.extend(await self._gh_back_dir_buttons(user_id, chat_id, str(file.get("path") or path)))
+        rows.append([{"text": "🔙 بازگشت", "callback_data": "adm:gh"}])
+        await self._send(chat_id, "\n".join(lines)[:3900], ikb(rows))
+
+    async def _handle_gh_choice(
+        self, choice: dict[str, Any], action: str, user_id: int, chat_id: int, answer: Any
+    ) -> None:
+        await self.db.clear_session(user_id, chat_id)
+        payload = choice.get("payload") if isinstance(choice.get("payload"), dict) else {}
+        op = str(payload.get("op") or "")
+        if op == "dir" and action == "open":
+            await answer("در حال دریافت…")
+            await self._gh_show_dir(
+                user_id, chat_id, str(payload.get("path") or ""), int(payload.get("page") or 0)
+            )
+        elif op == "file" and action == "open":
+            await answer("در حال دریافت…")
+            await self._gh_show_file(user_id, chat_id, str(payload.get("path") or ""))
+        elif op == "file" and action == "edit":
+            await answer("در حال دریافت…")
+            await self._gh_start_edit(user_id, chat_id, str(payload.get("path") or ""))
+        elif op == "file" and action == "del":
+            await self.db.drop_choice(choice["id"])
+            await answer("تأیید حذف لازم است.")
+            path = str(payload.get("path") or "")
+            token = await self.db.add_choice(
+                user_id, chat_id, "adm_gh", {"op": "delete_confirm", "path": path}, ttl=600
+            )
+            keyboard = ikb([
+                [{"text": "🗑 تأیید حذف فایل", "callback_data": f"c:{token}:del2"}],
+                [{"text": "❌ انصراف", "callback_data": "adm:ghrepo"}],
+            ])
+            await self._send(
+                chat_id,
+                "⚠️ <b>تأیید حذف فایل</b>\n\n"
+                f"فایل <code>{esc(path, 160)}</code> از مخزن حذف می‌شود و یک commit جدید ساخته خواهد شد.\n\n"
+                "آیا مطمئن هستید؟",
+                keyboard,
+            )
+        elif op == "delete_confirm" and action == "del2":
+            await self.db.drop_choice(choice["id"])
+            await answer("در حال حذف…")
+            await self._gh_delete_file(user_id, chat_id, str(payload.get("path") or ""))
+        elif op == "new" and action == "new":
+            await answer()
+            await self._gh_start_new(user_id, chat_id, str(payload.get("dir") or ""))
+        elif op == "workflow" and action == "open":
+            await answer("در حال دریافت…")
+            await self._gh_show_workflow(user_id, chat_id, int(payload.get("id") or 0))
+        elif op == "workflow" and action == "run":
+            await answer()
+            await self._gh_start_run(
+                user_id, chat_id, int(payload.get("id") or 0), str(payload.get("name") or "")
+            )
+        elif op == "workflow" and action == "toggle":
+            await answer("در حال انجام…")
+            await self._gh_toggle_workflow(user_id, chat_id, int(payload.get("id") or 0))
+        elif op == "cancel" and action == "cancel":
+            await self.db.drop_choice(choice["id"])
+            await answer("در حال لغو اجرا…")
+            await self._gh_cancel_run(
+                user_id,
+                chat_id,
+                int(payload.get("run_id") or 0),
+                int(payload.get("workflow_id") or 0),
+            )
+        elif op == "secret" and action == "open":
+            await answer()
+            await self._gh_show_secret(user_id, chat_id, str(payload.get("name") or ""))
+        elif op == "secret" and action == "edit":
+            await answer()
+            await self._gh_start_secret_edit(user_id, chat_id, str(payload.get("name") or ""))
+        elif op == "secret" and action == "del":
+            await self.db.drop_choice(choice["id"])
+            await answer("تأیید حذف لازم است.")
+            name = str(payload.get("name") or "")
+            token = await self.db.add_choice(
+                user_id, chat_id, "adm_gh", {"op": "secret_del", "name": name}, ttl=600
+            )
+            keyboard = ikb([
+                [{"text": "🗑 تأیید حذف سکرت", "callback_data": f"c:{token}:del2"}],
+                [{"text": "❌ انصراف", "callback_data": "adm:ghsec:0"}],
+            ])
+            await self._send(
+                chat_id,
+                "⚠️ <b>تأیید حذف سکرت</b>\n\n"
+                f"سکرت <code>{esc(name, 100)}</code> از مخزن حذف می‌شود. این کار قابل بازگشت نیست.\n\n"
+                "آیا مطمئن هستید؟",
+                keyboard,
+            )
+        elif op == "secret_del" and action == "del2":
+            await self.db.drop_choice(choice["id"])
+            await answer("در حال حذف…")
+            await self._gh_delete_secret(user_id, chat_id, str(payload.get("name") or ""))
+        else:
+            await answer("گزینه نامعتبر است.", alert=True)
+
+    async def _gh_start_new(self, user_id: int, chat_id: int, directory: str) -> None:
+        directory = directory.strip("/")
+        await self.db.set_session(user_id, chat_id, "adm_gh_new_path", {"dir": directory}, ttl=900)
+        where = "/" + directory if directory else "/"
+        await self._send(
+            chat_id,
+            "📄 <b>ساخت فایل جدید</b>\n\n"
+            f"پوشه: <code>{esc(where, 160)}</code>\n\n"
+            "مسیر فایل را نسبت به این پوشه بفرستید. مثال:\n"
+            "<code>notes.txt</code> یا <code>scripts/test.py</code>",
+            ikb([[{"text": "❌ انصراف", "callback_data": "adm:ghrepo"}]]),
+        )
+
+    async def _session_gh_new_path(
+        self, user_id: int, chat_id: int, payload: dict[str, Any], text: str
+    ) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self.db.clear_session(user_id, chat_id)
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        if not text:
+            await self._send(chat_id, "⚠️ مسیر فایل را بفرستید.")
+            return
+        directory = str(payload.get("dir") or "").strip("/")
+        relative = text.strip()
+        try:
+            combined = f"{directory}/{relative.lstrip('/')}" if directory else relative
+            path = normalize_repo_path(combined)
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 300)}")
+            return
+        try:
+            await gh.admin_get_file(path)
+        except ServiceError as exc:
+            if exc.code == "is_dir":
+                await self._send(chat_id, "⚠️ این مسیر یک پوشه است، نام فایل را کامل‌تر بفرستید.")
+                return
+            if exc.code != "not_found":
+                await self._send(chat_id, f"⚠️ {esc(exc.message, 400)}")
+                return
+        else:
+            await self._send(
+                chat_id,
+                "⚠️ فایلی با این مسیر از قبل وجود دارد. برای تغییر آن از بخش ویرایش فایل استفاده کنید یا مسیر دیگری بفرستید.",
+            )
+            return
+        await self.db.set_session(user_id, chat_id, "adm_gh_new_content", {"path": path}, ttl=900)
+        await self._send(
+            chat_id,
+            "📝 <b>محتوای فایل جدید</b>\n\n"
+            f"مسیر: <code>{esc(path, 160)}</code>\n\n"
+            "محتوای کامل فایل را به‌صورت متن بفرستید یا یک فایل متنی UTF-8 (حداکثر ۵۱۲ کیلوبایت) ارسال کنید.",
+            ikb([[{"text": "❌ انصراف", "callback_data": "adm:ghrepo"}]]),
+        )
+
+    async def _gh_extract_content(self, message: dict[str, Any]) -> str:
+        document = message.get("document")
+        if isinstance(document, dict):
+            file_id = str(document.get("file_id") or "")
+            if not file_id:
+                raise ServiceError("فایل ارسالی معتبر نیست.")
+            declared_size = document.get("file_size")
+            if isinstance(declared_size, (int, float)) and declared_size > ADMIN_FILE_MAX_BYTES:
+                raise ServiceError("حجم فایل بیشتر از حد مجاز (۵۱۲ کیلوبایت) است.")
+            temp_root = Path(self.config.temp_root)
+            try:
+                temp_root.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ServiceError("فضای موقت برای دریافت فایل در دسترس نیست.") from exc
+            with tempfile.TemporaryDirectory(prefix="gh-admin-", dir=str(temp_root)) as tmp:
+                dest = Path(tmp) / "upload.bin"
+                try:
+                    await self.api.download_file(file_id, dest, max_bytes=ADMIN_FILE_MAX_BYTES)
+                except Exception as exc:  # noqa: BLE001 - provider errors vary
+                    raise ServiceError("دریافت فایل ارسالی ناموفق بود.") from exc
+                raw = dest.read_bytes()
+            if len(raw) > ADMIN_FILE_MAX_BYTES:
+                raise ServiceError("حجم فایل بیشتر از حد مجاز (۵۱۲ کیلوبایت) است.")
+            if b"\x00" in raw:
+                raise ServiceError("فایل باید متنی و با کدگذاری UTF-8 باشد.")
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ServiceError("فایل باید متنی و با کدگذاری UTF-8 باشد.") from exc
+        text = str(message.get("text") or "")
+        if text == "":
+            raise ServiceError("محتوایی دریافت نشد. متن یا فایل متنی UTF-8 بفرستید یا /cancel را بزنید.")
+        return text
+
+    async def _session_gh_new_content(
+        self, user_id: int, chat_id: int, payload: dict[str, Any], message: dict[str, Any]
+    ) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self.db.clear_session(user_id, chat_id)
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        try:
+            path = normalize_repo_path(str(payload.get("path") or ""))
+            content = await self._gh_extract_content(message)
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 400)}")
+            return
+        try:
+            result = await gh.admin_save_file(
+                path, content, message=f"Create {path} via admin panel"
+            )
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 400)}")
+            return
+        await self.db.clear_session(user_id, chat_id)
+        await self.db.audit(
+            user_id, "admin.github.file.create", path, size=len(content.encode("utf-8"))
+        )
+        lines = [
+            "✅ فایل جدید در مخزن ساخته شد.",
+            f"مسیر: <code>{esc(result.get('path') or path, 160)}</code>",
+        ]
+        if result.get("commit"):
+            lines.append(f"commit: <code>{esc(str(result.get('commit'))[:12], 12)}</code>")
+        rows = await self._gh_back_dir_buttons(user_id, chat_id, path)
+        await self._send(chat_id, "\n".join(lines), ikb(rows))
+
+    async def _gh_start_edit(self, user_id: int, chat_id: int, path: str) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        try:
+            file = await gh.admin_get_file(path)
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 400)}")
+            return
+        if not file.get("sha"):
+            await self._send(chat_id, "⚠️ شناسه فایل دریافت نشد. صفحه فایل را بروزرسانی کنید.")
+            return
+        safe_path = str(file.get("path") or path)
+        await self.db.set_session(
+            user_id, chat_id, "adm_gh_edit", {"path": safe_path, "sha": str(file["sha"])}, ttl=900
+        )
+        content = str(file.get("content") or "")
+        preview = content[:300] if content else "(خالی)"
+        await self._send(
+            chat_id,
+            "✏️ <b>ویرایش فایل</b>\n\n"
+            f"مسیر: <code>{esc(safe_path, 160)}</code>\n"
+            f"حجم فعلی: {format_bytes(file.get('size'))}\n\n"
+            "محتوای کامل جدید را به‌صورت متن بفرستید یا یک فایل متنی UTF-8 (حداکثر ۵۱۲ کیلوبایت) ارسال کنید. "
+            "محتوای قبلی کامل جایگزین می‌شود.\n\n"
+            f"<b>پیش‌نمایش فعلی:</b>\n<code>{esc(preview, 300)}</code>",
+            ikb([[{"text": "❌ انصراف", "callback_data": "adm:ghrepo"}]]),
+        )
+
+    async def _session_gh_edit(
+        self, user_id: int, chat_id: int, payload: dict[str, Any], message: dict[str, Any]
+    ) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self.db.clear_session(user_id, chat_id)
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        try:
+            path = normalize_repo_path(str(payload.get("path") or ""))
+            sha = str(payload.get("sha") or "")
+            content = await self._gh_extract_content(message)
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 400)}")
+            return
+        try:
+            result = await gh.admin_save_file(
+                path,
+                content,
+                sha=sha or None,
+                message=f"Update {path} via admin panel",
+            )
+        except ServiceError as exc:
+            if exc.code == "conflict":
+                await self.db.clear_session(user_id, chat_id)
+                await self._send(
+                    chat_id,
+                    "⚠️ فایل از زمان باز شدن تغییر کرده است. صفحه فایل را دوباره باز کنید و ویرایش را از نو آغاز کنید.",
+                    ikb([[{"text": "🔄 تلاش دوباره", "callback_data": "adm:ghrepo"}, {"text": "🔙 بازگشت", "callback_data": "adm:gh"}]]),
+                )
+                return
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 400)}")
+            return
+        await self.db.clear_session(user_id, chat_id)
+        await self.db.audit(
+            user_id, "admin.github.file.update", path, size=len(content.encode("utf-8"))
+        )
+        lines = [
+            "✅ فایل با موفقیت به‌روزرسانی شد.",
+            f"مسیر: <code>{esc(result.get('path') or path, 160)}</code>",
+        ]
+        if result.get("commit"):
+            lines.append(f"commit: <code>{esc(str(result.get('commit'))[:12], 12)}</code>")
+        rows = await self._gh_back_dir_buttons(user_id, chat_id, path)
+        await self._send(chat_id, "\n".join(lines), ikb(rows))
+
+    async def _gh_delete_file(self, user_id: int, chat_id: int, path: str) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        try:
+            safe_path = normalize_repo_path(path)
+            file = await gh.admin_get_file(safe_path)
+            if not file.get("sha"):
+                raise ServiceError("شناسه فایل دریافت نشد. صفحه فایل را بروزرسانی کنید.")
+            result = await gh.admin_delete_file(
+                safe_path, str(file["sha"]), message=f"Delete {safe_path} via admin panel"
+            )
+        except ServiceError as exc:
+            await self._send(
+                chat_id,
+                f"⚠️ {esc(exc.message, 400)}",
+                ikb([[{"text": "📦 فایل‌های مخزن", "callback_data": "adm:ghrepo"}, {"text": "🔙 بازگشت", "callback_data": "adm:gh"}]]),
+            )
+            return
+        await self.db.audit(user_id, "admin.github.file.delete", safe_path)
+        lines = [
+            "🗑 فایل از مخزن حذف شد.",
+            f"مسیر: <code>{esc(safe_path, 160)}</code>",
+        ]
+        if result.get("commit"):
+            lines.append(f"commit: <code>{esc(str(result.get('commit'))[:12], 12)}</code>")
+        rows = await self._gh_back_dir_buttons(user_id, chat_id, safe_path)
+        await self._send(chat_id, "\n".join(lines), ikb(rows))
+
+    async def _gh_workflows(self, user_id: int, chat_id: int, page: int = 0) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        try:
+            workflows = await gh.admin_list_workflows()
+        except ServiceError as exc:
+            await self._send(
+                chat_id,
+                f"⚠️ {esc(exc.message, 400)}",
+                ikb([[{"text": "🔄 تلاش دوباره", "callback_data": "adm:ghws:0"}, {"text": "🔙 بازگشت", "callback_data": "adm:gh"}]]),
+            )
+            return
+        workflows = [item for item in workflows if isinstance(item, dict) and item.get("id")]
+        total = len(workflows)
+        pages = max(1, (total + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
+        page = max(0, min(page, pages - 1))
+        chunk = workflows[page * ITEMS_PER_PAGE : (page + 1) * ITEMS_PER_PAGE]
+        lines = ["⚙️ <b>اکشن‌های گیت‌هاب (Workflows)</b>\n"]
+        if not workflows:
+            lines.append("هیچ workflow در این مخزن پیدا نشد.")
+        rows: list[list[dict[str, Any] | None]] = []
+        for workflow in chunk:
+            state = str(workflow.get("state") or "")
+            state_label = "فعال ✅" if state == "active" else ("غیرفعال ⏸" if "disabled" in state else esc(state or "نامشخص", 24))
+            lines.append(
+                f"⚙️ <b>{esc(workflow.get('name'), 80)}</b> • {state_label}\n"
+                f"   <code>{esc(workflow.get('path'), 100)}</code>"
+            )
+            button = await self._gh_button(
+                user_id,
+                chat_id,
+                f"⚙️ {workflow.get('name')}",
+                {"op": "workflow", "id": int(workflow["id"]), "name": str(workflow.get("name") or "")},
+                "open",
+            )
+            rows.append([button])
+        nav: list[dict[str, Any] | None] = []
+        if page > 0:
+            nav.append({"text": "⬅️ صفحه قبل", "callback_data": f"adm:ghws:{page - 1}"})
+        if page + 1 < pages:
+            nav.append({"text": "صفحه بعد ➡️", "callback_data": f"adm:ghws:{page + 1}"})
+        if nav:
+            rows.append(nav)
+        rows.append([
+            {"text": "🔄 بروزرسانی", "callback_data": f"adm:ghws:{page}"},
+            {"text": "🔙 بازگشت", "callback_data": "adm:gh"},
+        ])
+        await self._send(chat_id, "\n".join(lines)[:3900], ikb(rows))
+
+    async def _gh_show_workflow(self, user_id: int, chat_id: int, workflow_id: int) -> None:
+        gh = self._gh_service()
+        if gh is None or workflow_id <= 0:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب یا شناسه workflow در دسترس نیست.")
+            return
+        try:
+            workflow = await gh.admin_get_workflow(workflow_id)
+            runs = await gh.admin_workflow_runs(workflow_id, limit=5)
+        except ServiceError as exc:
+            await self._send(
+                chat_id,
+                f"⚠️ {esc(exc.message, 400)}",
+                ikb([[{"text": "⚙️ اکشن‌ها", "callback_data": "adm:ghws:0"}, {"text": "🔙 بازگشت", "callback_data": "adm:gh"}]]),
+            )
+            return
+        state = str(workflow.get("state") or "")
+        active = state == "active"
+        state_label = "فعال ✅" if active else ("غیرفعال ⏸" if "disabled" in state else esc(state or "نامشخص", 24))
+        lines = [
+            f"⚙️ <b>{esc(workflow.get('name'), 80)}</b>\n",
+            f"مسیر: <code>{esc(workflow.get('path'), 100)}</code>",
+            f"وضعیت: {state_label}",
+        ]
+        if runs:
+            lines.append("\n🕘 <b>اجراهای اخیر:</b>")
+            for run in runs:
+                status = str(run.get("status") or "")
+                conclusion = str(run.get("conclusion") or "")
+                if status == "completed":
+                    if conclusion == "success":
+                        icon = "✅"
+                    elif conclusion in {"failure", "timed_out", "startup_failure"}:
+                        icon = "❌"
+                    elif conclusion == "cancelled":
+                        icon = "⛔️"
+                    else:
+                        icon = "⚪️"
+                    label = conclusion or "completed"
+                elif status in GH_WORKFLOW_ACTIVE_STATES:
+                    icon, label = "⏳", status
+                else:
+                    icon, label = "⚪️", status or "نامشخص"
+                lines.append(
+                    f"{icon} <b>#{run.get('run_number')}</b> • {esc(label, 24)} • شاخه <code>{esc(run.get('branch') or '-', 40)}</code>\n"
+                    f"   {format_tehran(run.get('created_at'))} • {esc(run.get('title'), 70)}"
+                )
+        else:
+            lines.append("\nهنوز اجرایی برای این workflow ثبت نشده است.")
+        workflow_payload = {
+            "op": "workflow",
+            "id": int(workflow.get("id") or workflow_id),
+            "name": str(workflow.get("name") or ""),
+        }
+        rows: list[list[dict[str, Any] | None]] = [
+            [
+                await self._gh_button(user_id, chat_id, "▶️ اجرا", workflow_payload, "run"),
+                await self._gh_button(
+                    user_id,
+                    chat_id,
+                    "⏸ غیرفعال‌سازی" if active else "✅ فعال‌سازی",
+                    workflow_payload,
+                    "toggle",
+                ),
+            ]
+        ]
+        for run in runs:
+            if str(run.get("status") or "") in GH_WORKFLOW_ACTIVE_STATES and run.get("id"):
+                rows.append([
+                    await self._gh_button(
+                        user_id,
+                        chat_id,
+                        f"⛔️ لغو اجرای #{run.get('run_number')}",
+                        {"op": "cancel", "run_id": int(run["id"]), "workflow_id": workflow_id},
+                        "cancel",
+                    )
+                ])
+        rows.append([
+            {"text": "🔄 بروزرسانی", "callback_data": f"adm:ghw:{workflow_id}"},
+            {"text": "🔙 اکشن‌ها", "callback_data": "adm:ghws:0"},
+        ])
+        rows.append([{"text": "🐙 گیت‌هاب", "callback_data": "adm:gh"}])
+        await self._send(chat_id, "\n".join(lines)[:3900], ikb(rows))
+
+    async def _gh_start_run(
+        self, user_id: int, chat_id: int, workflow_id: int, name: str
+    ) -> None:
+        if workflow_id <= 0:
+            await self._send(chat_id, "⚠️ شناسه workflow نامعتبر است.")
+            return
+        await self.db.set_session(
+            user_id,
+            chat_id,
+            "adm_gh_run",
+            {"workflow_id": workflow_id, "name": name[:100]},
+            ttl=600,
+        )
+        title = name or f"#{workflow_id}"
+        await self._send(
+            chat_id,
+            "▶️ <b>اجرای workflow</b>\n\n"
+            f"نام: <b>{esc(title, 80)}</b>\n\n"
+            "شاخه را به‌تنهایی یا همراه با ورودی‌های JSON بفرستید:\n"
+            "<code>main</code>\n"
+            "<code>main {\"reason\":\"manual\"}</code>\n"
+            "برای استفاده از شاخه پیش‌فرض مخزن <code>-</code> بفرستید.\n\n"
+            "⚠️ اگر workflow محدودیت هم‌زمانی داشته باشد، اجرای جدید تا پایان اجرای فعلی در صف می‌ماند.",
+            ikb([[{"text": "❌ انصراف", "callback_data": f"adm:ghw:{workflow_id}"}]]),
+        )
+
+    async def _session_gh_run(
+        self, user_id: int, chat_id: int, payload: dict[str, Any], text: str
+    ) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self.db.clear_session(user_id, chat_id)
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        workflow_id = int(payload.get("workflow_id") or 0)
+        name = str(payload.get("name") or "")
+        if workflow_id <= 0 or not text:
+            await self._send(chat_id, "⚠️ نام شاخه را بفرستید.")
+            return
+        parts = text.split(maxsplit=1)
+        inputs: dict[str, str] = {}
+        try:
+            if parts[0] in {"-", "default"}:
+                info = await gh.admin_repo_info()
+                ref = validate_branch(str(info.get("default_branch") or "main"))
+            else:
+                ref = validate_branch(parts[0])
+            if len(parts) > 1:
+                try:
+                    raw_inputs = json.loads(parts[1])
+                except ValueError as exc:
+                    raise ServiceError(
+                        'ورودی‌های JSON معتبر نیست. مثال: main {"reason":"manual"}'
+                    ) from exc
+                if not isinstance(raw_inputs, dict):
+                    raise ServiceError("ورودی‌های workflow باید یک JSON object باشند.")
+                for key, value in raw_inputs.items():
+                    if not isinstance(key, str) or not key or len(key) > 100:
+                        raise ServiceError("نام ورودی‌های workflow معتبر نیست.")
+                    if isinstance(value, bool):
+                        inputs[key] = "true" if value else "false"
+                    elif isinstance(value, (str, int, float)):
+                        inputs[key] = str(value)
+                    else:
+                        raise ServiceError("مقدار ورودی‌ها باید رشته، عدد یا true/false باشد.")
+                if len(inputs) > 20 or any(len(value) > 2000 for value in inputs.values()):
+                    raise ServiceError("ورودی‌های ارسالی بیش از حد مجاز است.")
+            await gh.admin_workflow_dispatch(workflow_id, ref, inputs or None)
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 400)}")
+            return
+        await self.db.clear_session(user_id, chat_id)
+        await self.db.audit(
+            user_id,
+            "admin.github.workflow.dispatch",
+            str(workflow_id),
+            ref=ref,
+            workflow=name[:80],
+            inputs=sorted(inputs),
+        )
+        lines = [
+            "✅ درخواست اجرای workflow ثبت شد.",
+            f"نام: <b>{esc(name or f'#{workflow_id}', 80)}</b>",
+            f"شاخه: <code>{esc(ref, 80)}</code>",
+        ]
+        if inputs:
+            lines.append("ورودی‌ها: <code>" + esc(", ".join(sorted(inputs)), 120) + "</code>")
+        lines.append("\nاجرای جدید ممکن است چند لحظه بعد در لیست اجراها ظاهر شود.")
+        rows = [
+            [
+                {"text": "🔄 مشاهده workflow", "callback_data": f"adm:ghw:{workflow_id}"},
+                {"text": "⚙️ اکشن‌ها", "callback_data": "adm:ghws:0"},
+            ]
+        ]
+        await self._send(chat_id, "\n".join(lines), ikb(rows))
+
+    async def _gh_toggle_workflow(self, user_id: int, chat_id: int, workflow_id: int) -> None:
+        gh = self._gh_service()
+        if gh is None or workflow_id <= 0:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب یا شناسه workflow در دسترس نیست.")
+            return
+        try:
+            workflow = await gh.admin_get_workflow(workflow_id)
+            enable = str(workflow.get("state") or "") != "active"
+            await gh.admin_workflow_toggle(workflow_id, enable=enable)
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 400)}")
+            return
+        await self.db.audit(
+            user_id,
+            "admin.github.workflow.enable" if enable else "admin.github.workflow.disable",
+            str(workflow_id),
+            workflow=str(workflow.get("name") or "")[:80],
+        )
+        state_text = "فعال شد" if enable else "غیرفعال شد"
+        await self._send(chat_id, f"{'✅' if enable else '⏸'} workflow «{esc(workflow.get('name'), 80)}» {state_text}.")
+        await self._gh_show_workflow(user_id, chat_id, workflow_id)
+
+    async def _gh_cancel_run(
+        self, user_id: int, chat_id: int, run_id: int, workflow_id: int
+    ) -> None:
+        gh = self._gh_service()
+        if gh is None or run_id <= 0:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب یا شناسه اجرا در دسترس نیست.")
+            return
+        try:
+            await gh.admin_cancel_run(run_id)
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 400)}")
+            return
+        await self.db.audit(
+            user_id, "admin.github.run.cancel", str(run_id), workflow_id=workflow_id
+        )
+        await self._send(chat_id, f"⛔️ درخواست لغو اجرای <code>{run_id}</code> فرستاده شد.")
+        if workflow_id > 0:
+            await self._gh_show_workflow(user_id, chat_id, workflow_id)
+
+    async def _gh_secrets(self, user_id: int, chat_id: int, page: int = 0) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        try:
+            data = await gh.admin_list_secrets()
+        except ServiceError as exc:
+            await self._send(
+                chat_id,
+                f"⚠️ {esc(exc.message, 400)}",
+                ikb([[{"text": "🔄 تلاش دوباره", "callback_data": "adm:ghsec:0"}, {"text": "🔙 بازگشت", "callback_data": "adm:gh"}]]),
+            )
+            return
+        secrets_list = data.get("secrets") if isinstance(data, dict) else []
+        secrets_list = [item for item in secrets_list or [] if isinstance(item, dict) and item.get("name")]
+        total = int(data.get("total_count") or len(secrets_list)) if isinstance(data, dict) else len(secrets_list)
+        pages = max(1, (len(secrets_list) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
+        page = max(0, min(page, pages - 1))
+        chunk = secrets_list[page * ITEMS_PER_PAGE : (page + 1) * ITEMS_PER_PAGE]
+        lines = [
+            "🔑 <b>سکرت‌های Actions</b>\n",
+            f"تعداد: {total}",
+            "مقادیر سکرت‌ها از گیت‌هاب خوانده نمی‌شوند؛ فقط نام و زمان بروزرسانی قابل مشاهده است.",
+        ]
+        if not secrets_list:
+            lines.append("\nهنوز سکرتی در این مخزن ثبت نشده است.")
+        rows: list[list[dict[str, Any] | None]] = []
+        for item in chunk:
+            name = str(item.get("name") or "")
+            updated = format_tehran(item.get("updated_at")) if item.get("updated_at") else "نامشخص"
+            lines.append(f"🔑 <code>{esc(name, 80)}</code> • {updated}")
+            button = await self._gh_button(
+                user_id, chat_id, f"🔑 {name}", {"op": "secret", "name": name}, "open"
+            )
+            rows.append([button])
+        nav: list[dict[str, Any] | None] = []
+        if page > 0:
+            nav.append({"text": "⬅️ صفحه قبل", "callback_data": f"adm:ghsec:{page - 1}"})
+        if page + 1 < pages:
+            nav.append({"text": "صفحه بعد ➡️", "callback_data": f"adm:ghsec:{page + 1}"})
+        if nav:
+            rows.append(nav)
+        rows.append([
+            {"text": "➕ افزودن سکرت", "callback_data": "adm:ghsecadd"},
+            {"text": "🔄 بروزرسانی", "callback_data": f"adm:ghsec:{page}"},
+        ])
+        rows.append([{"text": "🔙 بازگشت", "callback_data": "adm:gh"}])
+        await self._send(chat_id, "\n".join(lines)[:3900], ikb(rows))
+
+    async def _gh_show_secret(self, user_id: int, chat_id: int, name: str) -> None:
+        try:
+            safe_name = validate_secret_name(name)
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 300)}")
+            return
+        lines = [
+            "🔑 <b>مدیریت سکرت Actions</b>\n",
+            f"نام: <code>{esc(safe_name, 100)}</code>",
+            "\nمقدار این سکرت از گیت‌هاب خوانده نمی‌شود. می‌توانید مقدار جدیدی جایگزین کنید یا سکرت را حذف کنید.",
+        ]
+        rows = [
+            [
+                await self._gh_button(user_id, chat_id, "✏️ جایگزینی مقدار", {"op": "secret", "name": safe_name}, "edit"),
+                await self._gh_button(user_id, chat_id, "🗑 حذف سکرت", {"op": "secret", "name": safe_name}, "del"),
+            ],
+            [{"text": "🔑 لیست سکرت‌ها", "callback_data": "adm:ghsec:0"}, {"text": "🔙 بازگشت", "callback_data": "adm:gh"}],
+        ]
+        await self._send(chat_id, "\n".join(lines), ikb(rows))
+
+    async def _gh_start_secret_add(self, user_id: int, chat_id: int) -> None:
+        if self._gh_service() is None:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        await self.db.set_session(user_id, chat_id, "adm_gh_sec_name", {}, ttl=300)
+        await self._send(
+            chat_id,
+            "➕ <b>افزودن سکرت Actions</b>\n\n"
+            "نام سکرت را بفرستید. فقط حروف انگلیسی، عدد و _ مجاز است و نباید با <code>GITHUB_</code> شروع شود.\n"
+            "مثال: <code>BOT_GITHUB_TOKEN</code>\n\n"
+            "برای توکن مدیریت مخزن، نام <code>BOT_GITHUB_TOKEN</code> توصیه می‌شود.",
+            ikb([[{"text": "❌ انصراف", "callback_data": "adm:ghsec:0"}]]),
+        )
+
+    async def _session_gh_sec_name(self, user_id: int, chat_id: int, text: str) -> None:
+        try:
+            name = validate_secret_name(text)
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 300)}")
+            return
+        await self.db.set_session(user_id, chat_id, "adm_gh_sec_value", {"name": name}, ttl=180)
+        await self._send(
+            chat_id,
+            "🔐 <b>مقدار سکرت</b>\n\n"
+            f"نام: <code>{esc(name, 100)}</code>\n\n"
+            "مقدار جدید را در یک پیام بفرستید. پیام شما بلافاصله پس از دریافت از گفتگو حذف می‌شود و مقدار "
+            "در پایگاه داده، لاگ یا گزارش‌ها ذخیره نمی‌شود.\n\n"
+            "⏱ این مرحله تا ۳ دقیقه معتبر است. برای لغو /cancel را بفرستید.",
+            ikb([[{"text": "❌ انصراف", "callback_data": "adm:ghsec:0"}]]),
+        )
+
+    async def _gh_start_secret_edit(self, user_id: int, chat_id: int, name: str) -> None:
+        try:
+            safe_name = validate_secret_name(name)
+        except ServiceError as exc:
+            await self._send(chat_id, f"⚠️ {esc(exc.message, 300)}")
+            return
+        await self.db.set_session(user_id, chat_id, "adm_gh_sec_value", {"name": safe_name}, ttl=180)
+        await self._send(
+            chat_id,
+            "🔐 <b>مقدار جدید سکرت</b>\n\n"
+            f"نام: <code>{esc(safe_name, 100)}</code>\n\n"
+            "مقدار جدید را در یک پیام بفرستید. پیام شما بلافاصله پس از دریافت از گفتگو حذف می‌شود و مقدار "
+            "در پایگاه داده، لاگ یا گزارش‌ها ذخیره نمی‌شود.\n\n"
+            "⏱ این مرحله تا ۳ دقیقه معتبر است. برای لغو /cancel را بفرستید.",
+            ikb([[{"text": "❌ انصراف", "callback_data": "adm:ghsec:0"}]]),
+        )
+
+    async def _gh_delete_user_message(self, chat_id: int, message: dict[str, Any]) -> None:
+        message_id = message.get("message_id")
+        if not isinstance(message_id, int) or message_id <= 0:
+            return
+        try:
+            await self.api.delete_message(chat_id, message_id)
+        except Exception:  # noqa: BLE001 - deletion is best effort
+            log.warning("could not delete admin secret message")
+
+    async def _session_gh_sec_value(
+        self,
+        user_id: int,
+        chat_id: int,
+        payload: dict[str, Any],
+        message: dict[str, Any],
+        raw_text: str,
+    ) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self.db.clear_session(user_id, chat_id)
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        await self._gh_delete_user_message(chat_id, message)
+        name = str(payload.get("name") or "")
+        if not raw_text:
+            await self._send(
+                chat_id,
+                "⚠️ مقدار سکرت خالی است. یک مقدار غیرخالی بفرستید یا /cancel را بزنید.",
+                ikb([[{"text": "❌ انصراف", "callback_data": "adm:ghsec:0"}]]),
+            )
+            return
+        try:
+            safe_name = validate_secret_name(name)
+            result = await gh.admin_set_secret(safe_name, raw_text)
+        except ServiceError as exc:
+            await self._send(
+                chat_id,
+                f"⚠️ {esc(exc.message, 400)}",
+                ikb([[{"text": "🔑 لیست سکرت‌ها", "callback_data": "adm:ghsec:0"}]]),
+            )
+            return
+        await self.db.clear_session(user_id, chat_id)
+        await self.db.audit(user_id, "admin.github.secret.set", safe_name)
+        await self._send(
+            chat_id,
+            "✅ سکرت با موفقیت ذخیره شد.\n"
+            f"نام: <code>{esc(result.get('name') or safe_name, 100)}</code>\n\n"
+            "مقدار سکرت نمایش داده نمی‌شود. برای اعمال در اجراهای بعدی workflow، ربات را دوباره اجرا کنید.",
+            ikb([[{"text": "🔑 سکرت‌ها", "callback_data": "adm:ghsec:0"}, {"text": "🐙 گیت‌هاب", "callback_data": "adm:gh"}]]),
+        )
+
+    async def _gh_delete_secret(self, user_id: int, chat_id: int, name: str) -> None:
+        gh = self._gh_service()
+        if gh is None:
+            await self._send(chat_id, "⚠️ سرویس گیت‌هاب در دسترس نیست.")
+            return
+        try:
+            safe_name = validate_secret_name(name)
+            result = await gh.admin_delete_secret(safe_name)
+        except ServiceError as exc:
+            await self._send(
+                chat_id,
+                f"⚠️ {esc(exc.message, 400)}",
+                ikb([[{"text": "🔑 سکرت‌ها", "callback_data": "adm:ghsec:0"}]]),
+            )
+            return
+        await self.db.audit(user_id, "admin.github.secret.delete", safe_name)
+        await self._send(
+            chat_id,
+            f"🗑 سکرت <code>{esc(result.get('name') or safe_name, 100)}</code> از مخزن حذف شد.",
+            ikb([[{"text": "🔑 سکرت‌ها", "callback_data": "adm:ghsec:0"}, {"text": "🐙 گیت‌هاب", "callback_data": "adm:gh"}]]),
+        )

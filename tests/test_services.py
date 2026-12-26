@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from typing import Any
@@ -63,7 +64,9 @@ class FakeFetcher:
         params: dict[str, Any] | None = None,
         data: Any = None,
     ) -> tuple[str, int, dict[str, str], bytes]:
-        self.calls.append({"url": url, "headers": dict(headers or {}), "max_bytes": max_bytes, "method": method})
+        self.calls.append(
+            {"url": url, "headers": dict(headers or {}), "max_bytes": max_bytes, "method": method, "data": data}
+        )
         route = self._resolve(url)
         if isinstance(route, Exception):
             raise route
@@ -1558,6 +1561,329 @@ async def test_github_error_mapping(make_config) -> None:
         with pytest.raises(ServiceError, match=needle) as exc:
             await service.repo_info(f"owner/{name}")
         assert exc.value.retryable is retryable
+
+
+async def test_github_admin_repo_file_crud_and_validation(make_config) -> None:
+    from bale_bot.services.github import (
+        ADMIN_FILE_MAX_BYTES,
+        normalize_repo_path,
+        validate_branch,
+        validate_secret_name,
+    )
+
+    fetcher = FakeFetcher()
+    repo_api = "https://api.github.com/repos/owner/repo"
+    fetcher.add(
+        repo_api,
+        *_json_route(
+            {
+                "full_name": "owner/repo",
+                "default_branch": "main",
+                "private": True,
+                "description": " Bot   repo ",
+                "html_url": "https://github.com/owner/repo",
+                "pushed_at": "2026-12-26T00:00:00Z",
+                "permissions": {"push": True, "admin": False},
+            }
+        ),
+    )
+    fetcher.add(
+        f"{repo_api}/contents",
+        *_json_route(
+            [
+                {"name": "README.md", "type": "file", "path": "README.md", "size": 12, "sha": "f1"},
+                {"name": "scripts", "type": "dir", "path": "scripts", "size": 0, "sha": "d1"},
+            ]
+        ),
+    )
+    file_content = "print('سلام')\n"
+    encoded = base64.b64encode(file_content.encode("utf-8")).decode("ascii")
+    fetcher.add(
+        f"{repo_api}/contents/scripts/run.py",
+        *_json_route(
+            {
+                "type": "file",
+                "path": "scripts/run.py",
+                "size": len(file_content.encode("utf-8")),
+                "sha": "abc123",
+                "encoding": "base64",
+                "content": encoded,
+                "html_url": "https://github.com/owner/repo/blob/main/scripts/run.py",
+            }
+        ),
+    )
+    fetcher.add(
+        f"{repo_api}/contents/docs",
+        *_json_route([{"name": "a.md", "type": "file", "path": "docs/a.md"}]),
+    )
+    fetcher.add(
+        f"{repo_api}/contents/big.txt",
+        *_json_route(
+            {
+                "type": "file",
+                "path": "big.txt",
+                "size": ADMIN_FILE_MAX_BYTES + 1,
+                "sha": "b1",
+                "encoding": "base64",
+                "content": "",
+            }
+        ),
+    )
+    fetcher.add(
+        f"{repo_api}/contents/bin.dat",
+        *_json_route(
+            {
+                "type": "file",
+                "path": "bin.dat",
+                "size": 4,
+                "sha": "b2",
+                "encoding": "base64",
+                "content": base64.b64encode(b"a\x00bc").decode("ascii"),
+            }
+        ),
+    )
+    fetcher.add(
+        f"{repo_api}/contents/save.txt",
+        *_json_route(
+            {
+                "content": {"path": "save.txt", "sha": "newsha", "html_url": "https://github.com/owner/repo/blob/main/save.txt"},
+                "commit": {"sha": "commit123456", "html_url": "https://github.com/owner/repo/commit/commit123456"},
+            },
+            201,
+        ),
+    )
+    fetcher.add(
+        f"{repo_api}/contents/del.txt",
+        *_json_route(
+            {
+                "content": None,
+                "commit": {"sha": "commit999", "html_url": "https://github.com/owner/repo/commit/commit999"},
+            }
+        ),
+    )
+    service = GithubService(
+        make_config(backup_repository="owner/repo", github_token="ghp_admin", backup_token="ghp_backup"),
+        TTLCache(),
+        fetcher,
+    )
+    assert service.admin_status() == {"repo": "owner/repo", "token": True, "secrets_token": True}
+    info = await service.admin_repo_info()
+    assert info["full_name"] == "owner/repo"
+    assert info["default_branch"] == "main"
+    assert info["private"] is True
+    assert info["description"] == "Bot repo"
+    assert info["can_push"] is True and info["can_admin"] is False
+    assert fetcher.calls[0]["headers"]["Authorization"] == "Bearer ghp_admin"
+
+    entries = await service.admin_list_dir("")
+    assert [entry["name"] for entry in entries] == ["scripts", "README.md"]
+    assert entries[0]["type"] == "dir"
+
+    file = await service.admin_get_file("scripts/run.py")
+    assert file["content"] == file_content
+    assert file["sha"] == "abc123"
+    assert file["size"] == len(file_content.encode("utf-8"))
+    with pytest.raises(ServiceError) as exc:
+        await service.admin_get_file("docs")
+    assert exc.value.code == "is_dir"
+    with pytest.raises(ServiceError) as exc:
+        await service.admin_get_file("big.txt")
+    assert exc.value.code == "too_large"
+    with pytest.raises(ServiceError) as exc:
+        await service.admin_get_file("bin.dat")
+    assert exc.value.code == "binary"
+
+    saved = await service.admin_save_file("save.txt", "new content\n", message="Update save.txt via test")
+    assert saved["path"] == "save.txt"
+    assert saved["commit"] == "commit123456"
+    put_call = fetcher.calls[-1]
+    assert put_call["method"] == "PUT"
+    assert put_call["headers"]["Authorization"] == "Bearer ghp_admin"
+    put_body = json.loads(put_call["data"].decode("utf-8"))
+    assert put_body["message"] == "Update save.txt via test"
+    assert base64.b64decode(put_body["content"]).decode("utf-8") == "new content\n"
+    assert "sha" not in put_body
+
+    updated = await service.admin_save_file("save.txt", "updated", sha="oldsha", branch="main")
+    assert updated["sha"] == "newsha"
+    update_body = json.loads(fetcher.calls[-1]["data"].decode("utf-8"))
+    assert update_body["sha"] == "oldsha" and update_body["branch"] == "main"
+
+    deleted = await service.admin_delete_file("del.txt", "delsha", message="Delete del.txt via test")
+    assert deleted["commit"] == "commit999"
+    delete_call = fetcher.calls[-1]
+    assert delete_call["method"] == "DELETE"
+    delete_body = json.loads(delete_call["data"].decode("utf-8"))
+    assert delete_body["sha"] == "delsha" and delete_body["message"] == "Delete del.txt via test"
+
+    with pytest.raises(ServiceError):
+        await service.admin_save_file("save.txt", "x" * (ADMIN_FILE_MAX_BYTES + 1))
+
+    anonymous = GithubService(make_config(backup_repository="owner/repo"), TTLCache(), FakeFetcher())
+    assert anonymous.admin_status()["token"] is False
+    with pytest.raises(ServiceError, match="BOT_GITHUB_TOKEN"):
+        await anonymous.admin_list_dir("")
+    backup_only = GithubService(
+        make_config(backup_repository="owner/repo", backup_token="ghp_backup"), TTLCache(), FakeFetcher()
+    )
+    assert backup_only.admin_status() == {"repo": "owner/repo", "token": True, "secrets_token": False}
+    with pytest.raises(ServiceError, match="BOT_GITHUB_TOKEN"):
+        await backup_only.admin_list_secrets()
+
+    assert normalize_repo_path(" /a/b.txt/ ") == "a/b.txt"
+    assert normalize_repo_path("", allow_empty=True) == ""
+    for bad in ("", "a//b", "../x", "a/./b", "a\\b"):
+        with pytest.raises(ServiceError, match="مسیر فایل معتبر نیست"):
+            normalize_repo_path(bad)
+    assert validate_branch("feature/test-1") == "feature/test-1"
+    for bad in ("", "/main", "main/", "a..b", "a//b", "a b"):
+        with pytest.raises(ServiceError, match="نام شاخه معتبر نیست"):
+            validate_branch(bad)
+    assert validate_secret_name("BOT_GITHUB_TOKEN") == "BOT_GITHUB_TOKEN"
+    for bad in ("", "1ABC", "BAD-NAME", "GITHUB_TOKEN"):
+        with pytest.raises(ServiceError, match="نام سکرت"):
+            validate_secret_name(bad)
+
+
+async def test_github_admin_error_mapping(make_config) -> None:
+    fetcher = FakeFetcher()
+    base = "https://api.github.com/repos/owner/repo/actions"
+    fetcher.add(f"{base}/workflows?per_page=100", *_json_route({"message": "Resource not accessible by integration"}, 403))
+    fetcher.add(f"{base}/runs/11/cancel", *_json_route({"message": "Conflict"}, 409))
+    fetcher.add(f"{base}/workflows/99/dispatches", "not-json")
+    service = GithubService(make_config(backup_repository="owner/repo", github_token="ghp_admin"), TTLCache(), fetcher)
+    with pytest.raises(ServiceError, match="دسترسی توکن مدیریت گیت‌هاب") as exc:
+        await service.admin_list_workflows()
+    assert exc.value.code == "unauthorized"
+    with pytest.raises(ServiceError, match="تغییر کرده است") as exc:
+        await service.admin_cancel_run(11)
+    assert exc.value.code == "conflict"
+    with pytest.raises(ServiceError, match="پاسخ گیت‌هاب قابل خواندن نبود"):
+        await service.admin_workflow_dispatch(99, "main")
+    with pytest.raises(ServiceError, match="نام سکرت"):
+        await service.admin_delete_secret("GITHUB_TOKEN")
+
+
+async def test_github_admin_workflows_and_secrets(make_config) -> None:
+    from nacl import encoding, public
+
+    fetcher = FakeFetcher()
+    base = "https://api.github.com/repos/owner/repo/actions"
+    fetcher.add(
+        f"{base}/workflows?per_page=100",
+        *_json_route(
+            {
+                "workflows": [
+                    {"id": 5, "name": " Bale   Bot ", "path": ".github/workflows/run-bot.yml", "state": "active"},
+                    {"id": 0, "name": "bad", "path": "x"},
+                ]
+            }
+        ),
+    )
+    fetcher.add(
+        f"{base}/workflows/5",
+        *_json_route(
+            {"id": 5, "name": "Bale Bot", "path": ".github/workflows/run-bot.yml", "state": "active"}
+        ),
+    )
+    fetcher.add(
+        f"{base}/workflows/5/runs?per_page=5",
+        *_json_route(
+            {
+                "workflow_runs": [
+                    {
+                        "id": 100,
+                        "run_number": 7,
+                        "status": "in_progress",
+                        "conclusion": None,
+                        "head_branch": "main",
+                        "event": "workflow_dispatch",
+                        "display_title": "manual run",
+                        "created_at": "2026-12-26T10:00:00Z",
+                        "html_url": "https://github.com/owner/repo/actions/runs/100",
+                        "actor": {"login": "Mehi-s"},
+                    }
+                ]
+            }
+        ),
+    )
+    fetcher.add(f"{base}/workflows/5/dispatches", "", 204)
+    fetcher.add(f"{base}/workflows/5/disable", "", 204)
+    fetcher.add(f"{base}/workflows/5/enable", "", 204)
+    fetcher.add(f"{base}/runs/100/cancel", "", 202)
+
+    private_key = public.PrivateKey.generate()
+    public_key_b64 = private_key.public_key.encode(encoding.Base64Encoder()).decode("ascii")
+    fetcher.add(
+        f"{base}/secrets?per_page=100",
+        *_json_route(
+            {
+                "total_count": 2,
+                "secrets": [
+                    {"name": "Z_SECRET", "updated_at": "2026-12-26T00:00:00Z"},
+                    {"name": "A_SECRET", "updated_at": "2026-12-25T00:00:00Z"},
+                ],
+            }
+        ),
+    )
+    fetcher.add(
+        f"{base}/secrets/public-key",
+        *_json_route({"key_id": "key123", "key": public_key_b64}),
+    )
+    fetcher.add(f"{base}/secrets/NEW_SECRET", "", 204)
+    fetcher.add(f"{base}/secrets/OLD_SECRET", "", 204)
+    service = GithubService(make_config(backup_repository="owner/repo", github_token="ghp_admin"), TTLCache(), fetcher)
+
+    workflows = await service.admin_list_workflows()
+    assert workflows == [
+        {
+            "id": 5,
+            "name": "Bale Bot",
+            "path": ".github/workflows/run-bot.yml",
+            "state": "active",
+            "html_url": "",
+        }
+    ]
+    workflow = await service.admin_get_workflow(5)
+    assert workflow["name"] == "Bale Bot" and workflow["state"] == "active"
+    runs = await service.admin_workflow_runs(5, limit=5)
+    assert runs[0]["id"] == 100 and runs[0]["status"] == "in_progress"
+    assert runs[0]["branch"] == "main" and runs[0]["actor"] == "Mehi-s"
+
+    dispatched = await service.admin_workflow_dispatch(
+        5, "main", {"reason": "test", "flag": "true"}
+    )
+    assert dispatched == {"ref": "main"}
+    dispatch_call = fetcher.calls[-1]
+    assert dispatch_call["method"] == "POST"
+    assert dispatch_call["url"] == f"{base}/workflows/5/dispatches"
+    dispatch_body = json.loads(dispatch_call["data"].decode("utf-8"))
+    assert dispatch_body == {"ref": "main", "inputs": {"reason": "test", "flag": "true"}}
+
+    assert await service.admin_workflow_toggle(5, enable=False) == {"enabled": False}
+    assert fetcher.calls[-1]["url"] == f"{base}/workflows/5/disable"
+    assert await service.admin_workflow_toggle(5, enable=True) == {"enabled": True}
+    assert fetcher.calls[-1]["url"] == f"{base}/workflows/5/enable"
+    assert await service.admin_cancel_run(100) == {"run_id": 100}
+
+    listing = await service.admin_list_secrets()
+    assert listing["total_count"] == 2
+    assert [item["name"] for item in listing["secrets"]] == ["A_SECRET", "Z_SECRET"]
+
+    secret_value = "super-secret-value-123"
+    saved = await service.admin_set_secret("NEW_SECRET", secret_value)
+    assert saved == {"name": "NEW_SECRET"}
+    secret_call = fetcher.calls[-1]
+    assert secret_call["method"] == "PUT"
+    assert secret_call["url"] == f"{base}/secrets/NEW_SECRET"
+    secret_body = json.loads(secret_call["data"].decode("utf-8"))
+    assert secret_body["key_id"] == "key123"
+    assert secret_value not in str(secret_body)
+    sealed = public.SealedBox(private_key)
+    assert sealed.decrypt(base64.b64decode(secret_body["encrypted_value"])) == secret_value.encode("utf-8")
+    assert await service.admin_delete_secret("OLD_SECRET") == {"name": "OLD_SECRET"}
+    assert fetcher.calls[-1]["method"] == "DELETE"
+    assert fetcher.calls[-1]["url"] == f"{base}/secrets/OLD_SECRET"
 
 
 # --------------------------------------------------------------------------- web search
