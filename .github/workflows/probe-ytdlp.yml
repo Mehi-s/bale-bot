@@ -34,55 +34,48 @@ jobs:
           import asyncio, json, time
           from bale_bot.http import SafeFetcher
 
-          PIPED_LIST = "https://piped-instances.kavin.rocks/"
-          STATIC = [
-              "https://pipedapi.kavin.rocks",
-              "https://pipedapi.adminforge.de",
-              "https://pipedapi.leptons.xyz",
-              "https://pipedapi.reallyaweso.me",
-              "https://pipedapi.drgns.space",
-              "https://piped-api.lunar.icu",
-              "https://pipedapi.ducks.party",
-              "https://pipedapi.astartes.nl",
-              "https://pipedapi.nosebs.ru",
-              "https://api.piped.private.coffee",
-              "https://pipedapi.orangenet.cc",
-          ]
-
+          API = "https://api.piped.private.coffee"
           async def main():
-              async with SafeFetcher(timeout=10) as fetcher:
-                  async def fetch(url):
+              async with SafeFetcher(timeout=15) as fetcher:
+                  async def get(url):
+                      t = time.time()
                       try:
-                          _, st, _, body = await asyncio.wait_for(fetcher.fetch_bytes(url, max_bytes=2_000_000), timeout=10)
-                          return st, body
+                          _, st, _, body = await asyncio.wait_for(fetcher.fetch_bytes(url, max_bytes=3_000_000, headers={"Accept-Language": "en-US,en;q=0.8"}), timeout=15)
+                          return st, body, round(time.time()-t,1)
                       except Exception as e:
-                          return None, type(e).__name__
-                  st, body = await fetch(PIPED_LIST)
-                  print("piped-list", st, (len(body) if isinstance(body, bytes) else body))
-                  apis = []
+                          return None, type(e).__name__, round(time.time()-t,1)
+                  st, body, dt = await get(API + "/streams/dQw4w9WgXcQ")
+                  print("stream", st, dt, len(body) if isinstance(body, bytes) else body)
+                  if st == 200 and isinstance(body, bytes):
+                      d = json.loads(body.decode("utf-8"))
+                      print("keys", sorted(d.keys()))
+                      print("meta", str(d.get("title"))[:30], d.get("uploader"), d.get("duration"), d.get("views"), d.get("livestream"), d.get("hls"))
+                      for key in ("videoStreams", "audioStreams"):
+                          arr = d.get(key) or []
+                          print(key, len(arr))
+                          for x in arr[:20]:
+                              print("  ", {k: (str(v)[:70] if k == "url" else v) for k, v in x.items() if k in ("url","format","quality","mimeType","videoOnly","bitrate","contentLength","height","width","codec","audioTrack")})
+                      vs = d.get("videoStreams") or []
+                      if vs and vs[0].get("url"):
+                          import aiohttp
+                          async with aiohttp.ClientSession() as sess:
+                              try:
+                                  async with sess.get(vs[0]["url"], headers={"Range": "bytes=0-2047", "User-Agent": "Mozilla/5.0"}) as r:
+                                      chunk = await r.content.read(2048)
+                                      print("streamget", r.status, len(chunk), r.headers.get("content-type"), vs[0]["url"][:60])
+                              except Exception as e:
+                                  print("streamget", type(e).__name__, str(e)[:80])
+                  st, body, dt = await get(API + "/search?q=kouman&filter=videos")
+                  print("search", st, dt, len(body) if isinstance(body, bytes) else body)
                   if st == 200 and isinstance(body, bytes):
                       try:
-                          data = json.loads(body.decode("utf-8"))
-                          for entry in data if isinstance(data, list) else []:
-                              api = str((entry or {}).get("api_url") or "").rstrip("/")
-                              if api.startswith("https://") and api not in apis and api not in STATIC:
-                                  apis.append(api)
+                          d = json.loads(body.decode("utf-8"))
+                          items = d.get("items") or []
+                          print("items", len(items))
+                          for it in items[:3]:
+                              print("  ", sorted(it.keys()))
+                              print("  ", {k: str(it.get(k))[:80] for k in ("url","title","uploaderName","duration","views","thumbnail","type")})
                       except Exception as e:
-                          print("piped-list-json", str(e)[:80])
-                  print("piped-extra", len(apis), apis[:8])
-                  for api in STATIC + apis[:8]:
-                      t = time.time()
-                      st, body = await fetch(api + "/streams/dQw4w9WgXcQ")
-                      info = ""
-                      if st == 200 and isinstance(body, bytes):
-                          try:
-                              d = json.loads(body.decode("utf-8"))
-                              vs = d.get("videoStreams") or []
-                              as_ = d.get("audioStreams") or []
-                              urls = sum(1 for x in vs if x.get("url")) + sum(1 for x in as_ if x.get("url"))
-                              info = f"title={str(d.get('title'))[:18]!r} dur={d.get('duration')} vs={len(vs)} as={len(as_)} urls={urls} host={str((vs[0] if vs else {}).get('url',''))[:55]}"
-                          except Exception as e:
-                              info = "jsonfail " + str(e)[:50]
-                      print("piped", api.split("//")[1][:28], st, round(time.time()-t,1), info)
+                          print("search-fail", str(e)[:80], repr(body[:80]))
           asyncio.run(main())
           PY
