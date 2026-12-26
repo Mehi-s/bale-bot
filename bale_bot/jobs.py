@@ -564,13 +564,16 @@ class JobManager:
         if not qualities:
             qualities = list(ALLOWED_QUALITY_FALLBACK)
         max_duration = await self.db.get_int("max_yt_duration", 7200)
+        max_download = await self.db.get_int("max_download_bytes", 150_000_000)
         info = await self.youtube.video_formats(url, allowed_qualities=qualities, max_duration=max_duration)
         rows: list[list[dict[str, Any] | None]] = []
         for option in info["video_options"]:
             estimate = option.get("estimate_bytes")
             size_text = f"~{format_bytes(estimate)}" if estimate else "حجم نامشخص"
-            if estimate and estimate > self.config.upload_limit:
+            if estimate and estimate > max_download:
                 size_text += " ⚠️"
+            elif estimate and estimate > self.config.upload_limit:
+                size_text += " 📦"
             button = await self._choice(
                 job,
                 "yt_format",
@@ -590,6 +593,10 @@ class JobManager:
             option = info["audio_option"]
             estimate = option.get("estimate_bytes")
             size_text = f"~{format_bytes(estimate)}" if estimate else "حجم نامشخص"
+            if estimate and estimate > max_download:
+                size_text += " ⚠️"
+            elif estimate and estimate > self.config.upload_limit:
+                size_text += " 📦"
             button = await self._choice(
                 job,
                 "yt_format",
@@ -612,7 +619,8 @@ class JobManager:
             f"👤 {esc(info['channel'] or 'نامشخص', 50)}\n"
             f"⏱ {format_duration(info['duration'])}\n"
             f"📦 سقف حجم هر فایل: {format_bytes(self.config.upload_limit)}\n\n"
-            "کیفیت یا صوت موردنظر را انتخاب کنید. حجم‌ها تقریبی‌اند و ممکن است کمی متفاوت باشند."
+            "کیفیت یا صوت موردنظر را انتخاب کنید. حجم‌ها تقریبی‌اند و ممکن است کمی متفاوت باشند. "
+            "فایل‌های بزرگ‌تر از سقف ارسال، به‌صورت ZIP چندبخشی ارسال می‌شوند."
         )
         keyboard = ikb(rows)
         photo = await self._thumbnail(info.get("thumbnail"))
@@ -623,9 +631,11 @@ class JobManager:
 
     async def _do_youtube_download(self, job: dict[str, Any], args: dict[str, Any], work_dir: Path) -> None:
         estimate = args.get("estimate")
-        if isinstance(estimate, (int, float)) and estimate > self.config.upload_limit:
+        max_download = await self.db.get_int("max_download_bytes", 150_000_000)
+        if isinstance(estimate, (int, float)) and estimate > max_download:
             raise ServiceError(
-                f"حجم تقریبی این کیفیت ({format_bytes(estimate)}) از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+                f"حجم تقریبی این کیفیت ({format_bytes(estimate)}) از سقف مجاز دانلود "
+                f"({format_bytes(max_download)}) بیشتر است. کیفیت پایین‌تری انتخاب کنید."
             )
         audio = bool(args.get("audio"))
         height = int(args.get("height") or 0) or None
@@ -635,7 +645,7 @@ class JobManager:
             work_dir,
             height=height,
             audio=audio,
-            max_bytes=self.config.upload_limit,
+            max_bytes=max_download,
         )
         title = str(args.get("title") or "").strip() or "ویدیوی یوتیوب"
         label = str(args.get("label") or ("صوت" if audio else f"{height or ''}p"))

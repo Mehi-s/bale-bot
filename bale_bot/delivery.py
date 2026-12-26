@@ -136,17 +136,15 @@ class Delivery:
                 raise self._wrap(exc) from exc
             return sent
 
-        if kind in {"video", "audio"}:
-            raise DeliveryError("حجم فایل دانلودشده از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید.")
-
         # Too big: make a genuine deflated ZIP and split if still needed.
-        zip_path = path.with_name(path.name + ".zip")
         if path.suffix.lower() == ".zip":
             zip_path = path
+            archive_name = self._archive_name(filename, path.name)
         else:
-            self._make_zip(path, zip_path, sanitize_upload_name(filename))
+            zip_path = path.with_name(path.name + ".zip")
+            archive_name = self._archive_name(filename, path.name)
+            self._make_zip(path, zip_path, filename or path.name)
         zip_size = zip_path.stat().st_size
-        archive_name = (filename if path.suffix.lower() == ".zip" else filename + ".zip")
         if zip_size <= limit:
             data = zip_path.read_bytes()
             try:
@@ -171,7 +169,7 @@ class Delivery:
                 data = part.read_bytes()
                 note = (
                     f"{prefix}📦 بخش {index} از {total} — حجم: {format_bytes(len(data))}\n"
-                    "برای استفاده، همه بخش‌ها را دانلود و با نرم‌افزار 7-Zip روی بخش اول باز کنید."
+                    "همه بخش‌ها را در یک پوشه دانلود کنید، سپس بخش 001 را با 7-Zip باز کنید."
                 )
                 markup = keyboard if index == total else None
                 try:
@@ -191,10 +189,21 @@ class Delivery:
         return sent
 
     @staticmethod
+    def _archive_name(filename: str, source_name: str) -> str:
+        raw = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if raw.lower().endswith(".zip"):
+            return raw
+        name = raw or source_name
+        stem = Path(name).stem if "." in name else name
+        return f"{stem or 'file'}.zip"
+
+    @staticmethod
     def _make_zip(source: Path, dest: Path, arcname: str, compresslevel: int = 6) -> None:
-        clean = arcname.strip("/\\") or source.name
-        inner_name = clean.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] or source.name
-        folder = Path(inner_name).stem.strip() or "file"
+        clean = arcname.replace("\\", "/").strip("/")
+        inner_name = clean.rsplit("/", 1)[-1] or source.name
+        if inner_name in {".", ".."}:
+            inner_name = source.name
+        folder = Path(inner_name).stem.strip(" .") or "file"
         with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel) as archive:
             archive.write(source, arcname=f"{folder}/{inner_name}")
 

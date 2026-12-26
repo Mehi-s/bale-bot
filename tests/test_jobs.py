@@ -407,13 +407,14 @@ async def test_youtube_formats_keyboard_estimates_and_audio_option(db, make_conf
     photo = delivery.photos[-1]
     assert "Test &lt;Video&gt;" in photo["caption"]
     assert "سقف حجم هر فایل" in photo["caption"]
+    assert "ZIP چندبخشی" in photo["caption"]
     rows = photo["keyboard"]["inline_keyboard"]
     labels = [row[0]["text"] for row in rows]
     assert len(rows) == 4
-    assert labels[0].startswith("1080p") and "⚠️" in labels[0]
-    assert labels[1].startswith("720p") and "⚠️" not in labels[1]
+    assert labels[0].startswith("1080p") and "📦" in labels[0] and "⚠️" not in labels[0]
+    assert labels[1].startswith("720p") and "📦" not in labels[1] and "⚠️" not in labels[1]
     assert labels[2].startswith("360p") and "حجم نامشخص" in labels[2]
-    assert labels[3].startswith("🎵 صوت M4A")
+    assert labels[3].startswith("🎵 صوت M4A") and "📦" in labels[3]
     assert rows[0][0]["callback_data"].startswith("c:")
     assert rows[3][0]["callback_data"].endswith(":dl")
 
@@ -470,8 +471,9 @@ async def test_youtube_formats_without_thumbnail_falls_back_to_text(db, make_con
         await manager._do_youtube_formats(job, {"url": "https://youtu.be/aaaaaaaaaaa"}, Path("."))
 
 
-async def test_youtube_download_rejects_estimate_over_upload_limit(db, make_config):
+async def test_youtube_download_rejects_estimate_over_download_limit(db, make_config):
     manager, quota, _, _ = make_manager(db, make_config, upload_limit=1_000_000)
+    await db.set_setting("max_download_bytes", 3_000_000)
     called = False
 
     async def download(*args: object, **kwargs: object):
@@ -481,13 +483,49 @@ async def test_youtube_download_rejects_estimate_over_upload_limit(db, make_conf
 
     manager.youtube.download = download  # type: ignore[method-assign]
     job = {"id": "j3", "user_id": 522, "chat_id": 522}
-    with pytest.raises(ServiceError, match="از سقف ارسال در بله بیشتر است"):
+    with pytest.raises(ServiceError, match="از سقف مجاز دانلود"):
         await manager._do_youtube_download(
             job,
             {"url": "https://youtu.be/aaaaaaaaaaa", "height": 720, "estimate": 5_000_000},
             Path("."),
         )
     assert called is False
+
+
+async def test_youtube_download_allows_quality_over_upload_limit_for_parts(db, make_config, tmp_path):
+    manager, quota, _, delivery = make_manager(db, make_config, upload_limit=1_000_000)
+    await quota.grant_premium(703, days=30, source="test", reference="ref-703")
+    job_id, _ = await quota.admit_job(
+        user_id=703, chat_id=703, kind="youtube_download", args={"url": "x"}, lane="download"
+    )
+    job = await manager._claim("download")
+    assert job is not None
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    out = work_dir / "big.mp4"
+    out.write_bytes(b"x" * 2048)
+    captured: dict[str, int] = {}
+
+    async def download(url: str, dest_dir: Path, height=None, audio=False, max_bytes=0):
+        captured["max_bytes"] = max_bytes
+        return {"path": str(out), "size": 2048, "kind": "video", "ext": "mp4"}
+
+    manager.youtube.download = download  # type: ignore[method-assign]
+    await manager._do_youtube_download(
+        job,
+        {
+            "url": "https://youtu.be/dQw4w9WgXcQ",
+            "title": "Big Clip",
+            "height": 1080,
+            "label": "1080p",
+            "estimate": 2_500_000,
+        },
+        work_dir,
+    )
+    assert captured["max_bytes"] == 150_000_000
+    sent = delivery.files[-1]
+    assert sent["filename"] == "big.mp4"
+    assert sent["kind"] == "video"
 
 
 async def test_youtube_download_success_charges_and_sends_file(db, make_config, tmp_path):

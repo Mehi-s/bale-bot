@@ -110,7 +110,7 @@ def _visual(text: str, unicode_ok: bool) -> str:
     shaped = _RESHAPER.reshape(text) if _RESHAPER is not None else text
     if _get_display is not None:
         try:
-            return _get_display(shaped).strip()
+            return _get_display(shaped, base_dir="R").strip()
         except Exception:  # pragma: no cover - fallback below
             pass
     parts = [piece for piece in _RTL_SPLIT_RE.split(shaped) if piece]
@@ -121,6 +121,23 @@ def _visual(text: str, unicode_ok: bool) -> str:
         else:
             ordered.append(piece)
     return "".join(ordered).strip()
+
+
+def _draw_text(
+    draw: ImageDraw.ImageDraw,
+    box_x: int,
+    box_width: int,
+    y: int,
+    text: str,
+    font: Any,
+    fill: tuple[int, int, int],
+    unicode_ok: bool,
+) -> None:
+    shown = _visual(text, unicode_ok)
+    x = box_x
+    if _RTL_RE.search(text):
+        x = box_x + max(0, box_width - int(draw.textlength(shown, font=font)))
+    draw.text((x, y), shown, font=font, fill=fill)
 
 
 def format_views(views: Any) -> str:
@@ -304,30 +321,24 @@ def build_video_grid(videos: list[dict[str, Any]], thumbnails: list[bytes | None
             title_unicode,
         )
         for line_index, line in enumerate(title_lines):
-            draw.text(
-                (text_x, title_y + line_index * TITLE_LINE_HEIGHT),
-                _visual(line, title_unicode),
-                font=title_font,
-                fill=TEXT_MAIN,
+            _draw_text(
+                draw,
+                text_x,
+                text_width,
+                title_y + line_index * TITLE_LINE_HEIGHT,
+                line,
+                title_font,
+                TEXT_MAIN,
+                title_unicode,
             )
 
         meta_y = title_y + TITLE_LINE_HEIGHT * 2 + 8
         views_text = format_views(video.get("views"))
         channel = str(video.get("channel") or "").strip()
-        meta_x = text_x
-        if views_text:
-            views_shown = _visual(views_text, meta_unicode)
-            views_width = draw.textlength(views_shown, font=meta_font)
-            draw.text((meta_x, meta_y), views_shown, font=meta_font, fill=TEXT_MUTED)
-            meta_x += int(views_width) + 8
-            if channel:
-                dot = _visual("•", meta_unicode)
-                draw.text((meta_x, meta_y), dot, font=meta_font, fill=TEXT_MUTED)
-                meta_x += int(draw.textlength(dot, font=meta_font)) + 8
-        if channel:
-            remaining = max(40.0, text_x + text_width - meta_x)
-            channel_text = _fit(draw, channel, meta_font, remaining, meta_unicode)
-            draw.text((meta_x, meta_y), _visual(channel_text, meta_unicode), font=meta_font, fill=TEXT_MUTED)
+        meta_parts = [part for part in (views_text, channel) if part]
+        if meta_parts:
+            meta_text = _fit(draw, " • ".join(meta_parts), meta_font, text_width, meta_unicode)
+            _draw_text(draw, text_x, text_width, meta_y, meta_text, meta_font, TEXT_MUTED, meta_unicode)
 
     buffer = io.BytesIO()
     canvas.save(buffer, format="JPEG", quality=82, optimize=True)
@@ -388,11 +399,15 @@ def build_channel_grid(channels: list[dict[str, Any]], thumbnails: list[bytes | 
             title_unicode,
         )
         for line_index, line in enumerate(title_lines):
-            draw.text(
-                (text_x, title_y + line_index * TITLE_LINE_HEIGHT),
-                _visual(line, title_unicode),
-                font=title_font,
-                fill=TEXT_MAIN,
+            _draw_text(
+                draw,
+                text_x,
+                text_width,
+                title_y + line_index * TITLE_LINE_HEIGHT,
+                line,
+                title_font,
+                TEXT_MAIN,
+                title_unicode,
             )
 
         meta_y = title_y + TITLE_LINE_HEIGHT * 2 + 8
@@ -404,7 +419,7 @@ def build_channel_grid(channels: list[dict[str, Any]], thumbnails: list[bytes | 
         if not meta:
             meta = str(channel.get("description") or "").strip() or "کانال یوتیوب"
         meta_text = _fit(draw, meta, meta_font, text_width, meta_unicode)
-        draw.text((text_x, meta_y), _visual(meta_text, meta_unicode), font=meta_font, fill=TEXT_MUTED)
+        _draw_text(draw, text_x, text_width, meta_y, meta_text, meta_font, TEXT_MUTED, meta_unicode)
 
     buffer = io.BytesIO()
     canvas.save(buffer, format="JPEG", quality=82, optimize=True)

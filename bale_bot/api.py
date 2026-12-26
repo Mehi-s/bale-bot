@@ -36,7 +36,11 @@ def sanitize_upload_name(name: str, fallback: str = "file.bin") -> str:
     raw = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
     raw = raw.strip().replace(" ", "_")
     suffix = ""
-    if "." in raw:
+    part_match = re.match(r"^(.+?)((?:\.(?:zip|7z|rar|tar|gz|bz2|xz))?\.\d{3})$", raw, re.IGNORECASE)
+    if part_match:
+        raw = part_match.group(1)
+        suffix = part_match.group(2).lower()
+    elif "." in raw:
         base, ext = raw.rsplit(".", 1)
         if re.fullmatch(r"[A-Za-z0-9]{1,8}", ext):
             suffix = "." + ext.lower()

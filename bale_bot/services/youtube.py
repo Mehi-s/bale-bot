@@ -537,7 +537,7 @@ class YoutubeService:
         except TooLargeError as exc:
             dest.unlink(missing_ok=True)
             raise ServiceError(
-                "حجم فایل دانلودشده از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+                "حجم فایل دانلودشده از سقف مجاز دانلود بیشتر است. کیفیت پایین‌تری انتخاب کنید."
             ) from exc
         except FetchError as exc:
             dest.unlink(missing_ok=True)
@@ -650,7 +650,7 @@ class YoutubeService:
             estimate = _invidious_size(chosen, duration)
             if estimate is not None and estimate > max_bytes:
                 raise ServiceError(
-                    "حجم فایل دانلودشده از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+                    "حجم فایل دانلودشده از سقف مجاز دانلود بیشتر است. کیفیت پایین‌تری انتخاب کنید."
                 )
             is_m4a = _invidious_is_m4a_audio(chosen)
             temp = dest_dir / f"{video_id}.audio.{'m4a' if is_m4a else 'webm'}"
@@ -677,7 +677,7 @@ class YoutubeService:
             total_estimate = estimate + (audio_estimate or 0)
             if total_estimate > max_bytes:
                 raise ServiceError(
-                    "حجم فایل دانلودشده از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+                    "حجم فایل دانلودشده از سقف مجاز دانلود بیشتر است. کیفیت پایین‌تری انتخاب کنید."
                 )
         video_mime = _invidious_mime(chosen_video)
         video_ext = "mp4" if video_mime == "video/mp4" else "webm"
@@ -717,7 +717,7 @@ class YoutubeService:
         if size > max_bytes:
             path.unlink(missing_ok=True)
             raise ServiceError(
-                "حجم فایل دانلودشده از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+                "حجم فایل دانلودشده از سقف مجاز دانلود بیشتر است. کیفیت پایین‌تری انتخاب کنید."
             )
         if size <= 0:
             path.unlink(missing_ok=True)
@@ -1111,7 +1111,7 @@ class YoutubeService:
         if size > max_bytes:
             result_path.unlink(missing_ok=True)
             raise ServiceError(
-                "حجم فایل دانلودشده از سقف ارسال در بله بیشتر است. کیفیت پایین‌تری انتخاب کنید."
+                "حجم فایل دانلودشده از سقف مجاز دانلود بیشتر است. کیفیت پایین‌تری انتخاب کنید."
             )
         if size <= 0:
             result_path.unlink(missing_ok=True)

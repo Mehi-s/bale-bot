@@ -72,12 +72,15 @@ def _channel(index: int) -> dict:
     }
 
 
-def test_visual_preserves_persian_digit_order_and_ltr_prefix() -> None:
+def test_visual_preserves_persian_digit_order_and_rtl_base_direction() -> None:
     rtl = _visual("آموزش ۲۰۲۶", True)
     assert rtl.startswith("۲۰۲۶")
     assert "۶۲۰۲" not in rtl
     mixed = _visual("Top 10 آموزش Python vs Rust", True)
-    assert mixed.startswith("Top 10 ")
+    assert mixed.startswith("Python vs Rust ")
+    assert mixed.endswith("Top 10")
+    brand = _visual("Arman VPN آموزش نصب", True)
+    assert brand.endswith("Arman VPN")
     assert _visual("سلام Hi", False) == "Hi"
 
 
