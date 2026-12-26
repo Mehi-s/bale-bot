@@ -25,59 +25,55 @@ jobs:
         shell: bash
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
 
-      - name: Probe service paths
+      - name: Probe HTML fallbacks
         shell: bash
         env:
           PYTHONIOENCODING: utf-8
         run: |
           python - <<'PY'
-          import asyncio, time
-          from bale_bot.cache import TTLCache
-          from bale_bot.config import Config
+          import asyncio, json, re, time
           from bale_bot.http import SafeFetcher
-          from bale_bot.services.youtube import INVIDIOUS_FALLBACK_HOSTS, INVIDIOUS_LIST_URL, YoutubeService
+          from urllib.parse import quote_plus
 
-          CFG = Config(bot_token="1:x", owners=frozenset(), state_key="x")
-          URLS = ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+          def extract_json(html, names):
+              for name in names:
+                  m = re.search(r'(?:var |window\["' + re.escape(name) + r'"\]\s*=\s*)(\{.+?\});', html, re.DOTALL)
+                  if m:
+                      try:
+                          return json.loads(m.group(1))
+                      except Exception:
+                          pass
+              return None
 
           async def main():
-              async with SafeFetcher() as fetcher:
-                  for url in URLS:
-                      svc = YoutubeService(CFG, TTLCache(), fetcher)
-                      t = time.time()
-                      try:
-                          r = await svc.video_formats(url, allowed_qualities=[240, 360, 480, 720], max_duration=7200)
-                          print("direct ok", url[-11:], "t", round(time.time()-t, 1), [o["label"] for o in r["video_options"]], "audio", bool(r.get("audio_option")))
-                      except Exception as e:
-                          print("direct err", url[-11:], "t", round(time.time()-t, 1), type(e).__name__, getattr(e, "code", None), getattr(e, "retryable", None), str(e)[:120])
-
-                  for url in URLS:
-                      svc = YoutubeService(CFG, TTLCache(), fetcher)
-                      async def bot_run(self, args, timeout=60):
-                          return 1, "", "ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication."
-                      svc._run = bot_run.__get__(svc)  # type: ignore[method-assign]
-                      t = time.time()
-                      try:
-                          r = await svc.video_formats(url, allowed_qualities=[240, 360, 480, 720], max_duration=7200)
-                          print("fallback ok", url[-11:], "t", round(time.time()-t, 1), [o["label"] for o in r["video_options"]], "audio", bool(r.get("audio_option")))
-                      except Exception as e:
-                          print("fallback err", url[-11:], "t", round(time.time()-t, 1), type(e).__name__, getattr(e, "code", None), getattr(e, "retryable", None), str(e)[:120])
-
-              async with SafeFetcher() as fetcher:
-                  svc = YoutubeService(CFG, TTLCache(), fetcher)
-                  for host in [*INVIDIOUS_FALLBACK_HOSTS]:
-                      t = time.time()
-                      try:
-                          data = await svc._get_json(f"{host}/api/v1/videos/dQw4w9WgXcQ?local=true", max_bytes=2_000_000, headers={"Accept-Language": "en-US,en;q=0.8"})
-                          print("inv-json", host, "t", round(time.time()-t, 1), "adaptive", len(data.get("adaptiveFormats") or []) if isinstance(data, dict) else type(data).__name__)
-                      except Exception as e:
-                          print("inv-json", host, "t", round(time.time()-t, 1), type(e).__name__, str(e)[:110])
+              async with SafeFetcher(timeout=20) as fetcher:
                   t = time.time()
-                  try:
-                      data = await svc._get_json(INVIDIOUS_LIST_URL, max_bytes=1_000_000)
-                      print("inv-list t", round(time.time()-t, 1), "entries", len(data) if isinstance(data, list) else type(data).__name__)
-                  except Exception as e:
-                      print("inv-list t", round(time.time()-t, 1), type(e).__name__, str(e)[:110])
+                  _, st, _, body = await fetcher.fetch_bytes("https://www.youtube.com/watch?v=dQw4w9WgXcQ", max_bytes=4_000_000, headers={"Accept-Language": "en-US,en;q=0.8"})
+                  html = body.decode("utf-8", "replace")
+                  pr = extract_json(html, ["ytInitialPlayerResponse"])
+                  print("watch", st, round(time.time()-t,1), "player", bool(pr), "size", len(body))
+                  if pr:
+                      print("playability", ((pr.get("playabilityStatus") or {}).get("status")), str(((pr.get("playabilityStatus") or {}).get("reason")) or "")[:60])
+                      sd = pr.get("streamingData") or {}
+                      fmts = sd.get("formats") or []
+                      afmts = sd.get("adaptiveFormats") or []
+                      print("formats", len(fmts), "adaptive", len(afmts))
+                      for f in (fmts + afmts)[:12]:
+                          print(" fmt", f.get("itag"), f.get("mimeType", "")[:24], f.get("height"), f.get("qualityLabel"), "url" if f.get("url") else ("cipher" if f.get("signatureCipher") else "no-url"), f.get("contentLength"))
+                      keys = sorted(set().union(*[set(f.keys()) for f in (fmts + afmts)])) if (fmts or afmts) else []
+                      print("keys", keys)
+                  t = time.time()
+                  _, st, _, body = await fetcher.fetch_bytes("https://www.youtube.com/results?search_query=" + quote_plus("kouman"), max_bytes=4_000_000, headers={"Accept-Language": "en-US,en;q=0.8"})
+                  html = body.decode("utf-8", "replace")
+                  data = extract_json(html, ["ytInitialData"])
+                  texts = html.count("videoRenderer")
+                  print("search-page", st, round(time.time()-t,1), "ytInitialData", bool(data), "videoRenderer-str", texts)
+
+                  async with SafeFetcher(timeout=20) as f2:
+                      t = time.time()
+                      _, st, _, body = await f2.fetch_bytes("https://yt.chocolatemoo53.com/api/v1/search?q=" + quote_plus("kouman") + "&type=video", max_bytes=3_000_000, headers={"Accept-Language": "en-US,en;q=0.8"})
+                      d = json.loads(body)
+                      print("inv-search", st, round(time.time()-t,1), "items", len(d), "first", str((d[0] if isinstance(d, list) and d else {}).get("videoId"))[:20])
 
           asyncio.run(main())
           PY
