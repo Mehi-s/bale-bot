@@ -31,66 +31,58 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: |
           python - <<'PY'
-          import asyncio, json, re, time
-          from urllib.parse import urlsplit
+          import asyncio, json, time
           from bale_bot.http import SafeFetcher
 
-          def extract_json(html, name):
-              for m in re.finditer(re.escape(name), html):
-                  idx = m.start() + len(name)
-                  eq = html.find("=", idx)
-                  if eq < 0 or eq - idx > 20:
-                      continue
-                  start = html.find("{", eq)
-                  if start < 0 or start - eq > 10:
-                      continue
-                  depth = 0; in_str = False; esc = False
-                  for pos in range(start, len(html)):
-                      ch = html[pos]
-                      if in_str:
-                          if esc: esc = False
-                          elif ch == "\\": esc = True
-                          elif ch == '"': in_str = False
-                          continue
-                      if ch == '"': in_str = True
-                      elif ch == "{": depth += 1
-                      elif ch == "}":
-                          depth -= 1
-                          if depth == 0:
-                              try: return json.loads(html[start:pos+1])
-                              except Exception: break
-              return None
+          PIPED_LIST = "https://piped-instances.kavin.rocks/"
+          STATIC = [
+              "https://pipedapi.kavin.rocks",
+              "https://pipedapi.adminforge.de",
+              "https://pipedapi.leptons.xyz",
+              "https://pipedapi.reallyaweso.me",
+              "https://pipedapi.drgns.space",
+              "https://piped-api.lunar.icu",
+              "https://pipedapi.ducks.party",
+              "https://pipedapi.astartes.nl",
+              "https://pipedapi.nosebs.ru",
+              "https://api.piped.private.coffee",
+              "https://pipedapi.orangenet.cc",
+          ]
 
           async def main():
-              variants = [
-                  ("www", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
-                  ("www-bpctr", "https://www.youtube.com/watch?v=dQw4w9WgXcQ&bpctr=9999999999&has_verified=1"),
-                  ("m", "https://m.youtube.com/watch?v=dQw4w9WgXcQ"),
-                  ("music", "https://music.youtube.com/watch?v=dQw4w9WgXcQ"),
-                  ("embed", "https://www.youtube.com/embed/dQw4w9WgXcQ"),
-                  ("nocookie", "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"),
-              ]
-              async with SafeFetcher(timeout=15) as fetcher:
-                  for name, url in variants:
-                      t = time.time()
+              async with SafeFetcher(timeout=10) as fetcher:
+                  async def fetch(url):
                       try:
-                          _, st, _, body = await fetcher.fetch_bytes(url, max_bytes=5_000_000, headers={"Accept-Language": "en-US,en;q=0.8"})
-                          html = body.decode("utf-8", "replace")
-                          pr = extract_json(html, "ytInitialPlayerResponse")
-                          info = ""
-                          if pr:
-                              sd = pr.get("streamingData") or {}
-                              fmts = (sd.get("formats") or []) + (sd.get("adaptiveFormats") or [])
-                              info = f"play={((pr.get('playabilityStatus') or {}).get('status'))} n={len(fmts)} urls={sum(1 for f in fmts if f.get('url'))} cipher={sum(1 for f in fmts if f.get('signatureCipher'))}"
-                          print("variant", name, st, round(time.time()-t,1), len(body), "player", bool(pr), info)
-                          if pr and any(f.get("url") for f in ((pr.get("streamingData") or {}).get("formats") or []) + ((pr.get("streamingData") or {}).get("adaptiveFormats") or [])):
-                              first = next(f for f in ((pr.get("streamingData") or {}).get("formats") or []) + ((pr.get("streamingData") or {}).get("adaptiveFormats") or []) if f.get("url"))
-                              async with __import__("aiohttp").ClientSession() as s:
-                                  async with s.get(first["url"], headers={"Range": "bytes=0-1023", "User-Agent": "Mozilla/5.0"}) as r:
-                                      chunk = await r.content.read(1024)
-                                      print(" stream", r.status, len(chunk), urlsplit(first["url"]).hostname, str(first.get("mimeType"))[:20])
+                          _, st, _, body = await asyncio.wait_for(fetcher.fetch_bytes(url, max_bytes=2_000_000), timeout=10)
+                          return st, body
                       except Exception as e:
-                          print("variant", name, "ERR", type(e).__name__, str(e)[:80])
-
+                          return None, type(e).__name__
+                  st, body = await fetch(PIPED_LIST)
+                  print("piped-list", st, (len(body) if isinstance(body, bytes) else body))
+                  apis = []
+                  if st == 200 and isinstance(body, bytes):
+                      try:
+                          data = json.loads(body.decode("utf-8"))
+                          for entry in data if isinstance(data, list) else []:
+                              api = str((entry or {}).get("api_url") or "").rstrip("/")
+                              if api.startswith("https://") and api not in apis and api not in STATIC:
+                                  apis.append(api)
+                      except Exception as e:
+                          print("piped-list-json", str(e)[:80])
+                  print("piped-extra", len(apis), apis[:8])
+                  for api in STATIC + apis[:8]:
+                      t = time.time()
+                      st, body = await fetch(api + "/streams/dQw4w9WgXcQ")
+                      info = ""
+                      if st == 200 and isinstance(body, bytes):
+                          try:
+                              d = json.loads(body.decode("utf-8"))
+                              vs = d.get("videoStreams") or []
+                              as_ = d.get("audioStreams") or []
+                              urls = sum(1 for x in vs if x.get("url")) + sum(1 for x in as_ if x.get("url"))
+                              info = f"title={str(d.get('title'))[:18]!r} dur={d.get('duration')} vs={len(vs)} as={len(as_)} urls={urls} host={str((vs[0] if vs else {}).get('url',''))[:55]}"
+                          except Exception as e:
+                              info = "jsonfail " + str(e)[:50]
+                      print("piped", api.split("//")[1][:28], st, round(time.time()-t,1), info)
           asyncio.run(main())
           PY
