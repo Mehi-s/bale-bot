@@ -1,0 +1,125 @@
+name: Bale bot segment
+description: Run one bounded bot segment and preserve its encrypted SQLite checkpoint
+
+inputs:
+  segment:
+    description: Segment index (1-7)
+    required: true
+  deadline_epoch:
+    description: Hard session deadline as Unix seconds
+    required: true
+  segment_seconds:
+    description: Maximum seconds this segment may run
+    required: false
+    default: "3000"
+  bale_bot_token:
+    required: true
+  owner_ids:
+    required: false
+    default: ""
+  state_encryption_key:
+    required: true
+  state_encryption_key_previous:
+    required: false
+    default: ""
+  backup_token:
+    required: true
+  backup_repository:
+    required: true
+  backup_branch:
+    required: false
+    default: state-backups
+  backup_required:
+    required: false
+    default: "true"
+  payment_provider_token:
+    required: false
+    default: ""
+  github_service_token:
+    required: false
+    default: ""
+  google_api_key:
+    required: false
+    default: ""
+  google_cse_id:
+    required: false
+    default: ""
+  youtube_proxy:
+    required: false
+    default: ""
+  youtube_cookies:
+    required: false
+    default: ""
+
+outputs:
+  restore:
+    description: "true when an admin restore requested process handoff"
+    value: ${{ steps.run.outputs.restore }}
+  exit_code:
+    description: Process exit code (42 means restore handoff)
+    value: ${{ steps.run.outputs.exit_code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run bot segment
+      id: run
+      shell: bash
+      env:
+        BALE_BOT_TOKEN: ${{ inputs.bale_bot_token }}
+        OWNER_IDS: ${{ inputs.owner_ids }}
+        STATE_ENCRYPTION_KEY: ${{ inputs.state_encryption_key }}
+        STATE_ENCRYPTION_KEY_PREVIOUS: ${{ inputs.state_encryption_key_previous }}
+        STATE_DB: data/state.db
+        TEMP_ROOT: tmp/bale-bot
+        STATE_BACKUP_REPOSITORY: ${{ inputs.backup_repository }}
+        STATE_BACKUP_TOKEN: ${{ inputs.backup_token }}
+        STATE_BACKUP_BRANCH: ${{ inputs.backup_branch }}
+        STATE_BACKUP_REQUIRED: ${{ inputs.backup_required }}
+        STATE_BACKUP_INTERVAL: "600"
+        STATE_MAX_BYTES: "67108864"
+        SEGMENT_SECONDS: ${{ inputs.segment_seconds }}
+        BOT_DEADLINE_EPOCH: ${{ inputs.deadline_epoch }}
+        RESTORE_FLAG_FILE: checkpoint/restore.flag
+        PAYMENT_PROVIDER_TOKEN: ${{ inputs.payment_provider_token }}
+        GITHUB_SERVICE_TOKEN: ${{ inputs.github_service_token }}
+        GOOGLE_API_KEY: ${{ inputs.google_api_key }}
+        GOOGLE_CSE_ID: ${{ inputs.google_cse_id }}
+        YOUTUBE_PROXY: ${{ inputs.youtube_proxy }}
+        YOUTUBE_COOKIES: ${{ inputs.youtube_cookies }}
+      run: |
+        set +e
+        python -m bale_bot
+        code=$?
+        set -e
+        echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+        if [ "$code" = "42" ] || [ -f checkpoint/restore.flag ]; then
+          echo "restore=true" >> "$GITHUB_OUTPUT"
+          echo "Restore handoff detected; state checkpoint upload will be skipped."
+        else
+          echo "restore=false" >> "$GITHUB_OUTPUT"
+        fi
+        if [ "$code" = "0" ] || [ "$code" = "42" ]; then
+          exit 0
+        fi
+        exit "$code"
+
+    - name: Seal encrypted state checkpoint
+      if: always() && steps.run.outputs.restore != 'true' && hashFiles('data/state.db') != ''
+      shell: bash
+      env:
+        STATE_ENCRYPTION_KEY: ${{ inputs.state_encryption_key }}
+        STATE_MAX_BYTES: "67108864"
+      run: |
+        mkdir -p checkpoint
+        rm -f checkpoint/state.db.enc
+        python scripts/state_snapshot.py --db data/state.db --output checkpoint/state.db.enc
+
+    - name: Upload encrypted checkpoint artifact
+      if: always() && steps.run.outputs.restore != 'true' && hashFiles('checkpoint/state.db.enc') != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd4
+      with:
+        name: bale-state-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.segment }}
+        path: checkpoint/state.db.enc
+        if-no-files-found: ignore
+        retention-days: 2

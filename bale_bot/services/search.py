@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+import asyncio
+import re
+import xml.etree.ElementTree as ET
+from urllib.parse import quote_plus, urlencode
+
+from ..cache import TTLCache
+from ..config import Config
+from ..http import FetchError, SafeFetcher
+from .errors import ServiceError
+
+
+class SearchService:
+    def __init__(self, config: Config, cache: TTLCache, fetcher: SafeFetcher) -> None:
+        self.config = config
+        self.cache = cache
+        self.fetcher = fetcher
+
+    def provider_name(self) -> str:
+        return "Google" if self.config.google_api_key and self.config.google_cse_id else "خودکار"
+
+    async def search(self, query: str, limit: int = 8) -> list[dict[str, str]]:
+        text = " ".join((query or "").split())[:200]
+        if len(text) < 2:
+            raise ServiceError("عبارت جستجو خیلی کوتاه است.")
+
+        async def load() -> list[dict[str, str]]:
+            errors: list[str] = []
+            if self.config.google_api_key and self.config.google_cse_id:
+                try:
+                    results = await self._google(text, limit)
+                    if results:
+                        return results
+                except (FetchError, ServiceError) as exc:
+                    errors.append(getattr(exc, "message", str(exc)))
+            try:
+                results = await self._ddgs(text, limit)
+                if results:
+                    return results
+            except Exception as exc:  # ddgs raises several unrelated error types
+                errors.append(str(exc))
+            try:
+                results = await self._bing_rss(text, limit)
+                if results:
+                    return results
+            except (FetchError, ServiceError, ET.ParseError) as exc:
+                errors.append(getattr(exc, "message", str(exc)))
+            raise ServiceError("جستجوی وب در حال حاضر نتیجه‌ای برنگرداند. کمی بعد دوباره تلاش کنید.", retryable=True)
+
+        return await self.cache.get_or_load(f"web:{text.lower()}:{limit}", 300, load)
+
+    async def _google(self, query: str, limit: int) -> list[dict[str, str]]:
+        params = {
+            "key": self.config.google_api_key or "",
+            "cx": self.config.google_cse_id or "",
+            "q": query,
+            "num": str(min(10, max(1, limit))),
+            "safe": "active",
+        }
+        # Query string carries the API key; build URL explicitly so it is never logged as params dict.
+        url = "https://www.googleapis.com/customsearch/v1?" + urlencode(params)
+        data = await self.fetcher.fetch_json(url, max_bytes=1_500_000)
+        results: list[dict[str, str]] = []
+        for item in (data.get("items") or [])[:limit]:
+            if not isinstance(item, dict):
+                continue
+            link = str(item.get("link") or "")
+            if not (link.startswith("https://") or link.startswith("http://")):
+                continue
+            results.append(
+                {
+                    "title": " ".join(str(item.get("title") or "").split())[:120] or link,
+                    "url": link,
+                    "snippet": " ".join(str(item.get("snippet") or "").split())[:220],
+                    "source": "Google",
+                }
+            )
+        if not results:
+            raise ServiceError("جستجوی گوگل نتیجه‌ای پیدا نکرد.")
+        return results
+
+    async def _ddgs(self, query: str, limit: int) -> list[dict[str, str]]:
+        def run() -> list[dict[str, str]]:
+            from ddgs import DDGS
+
+            rows = DDGS(timeout=12).text(query, max_results=limit, safesearch="moderate")
+            return list(rows or [])
+
+        rows = await asyncio.wait_for(asyncio.to_thread(run), timeout=25)
+        results: list[dict[str, str]] = []
+        for row in rows[:limit]:
+            if not isinstance(row, dict):
+                continue
+            link = str(row.get("href") or row.get("url") or "")
+            if not (link.startswith("https://") or link.startswith("http://")):
+                continue
+            results.append(
+                {
+                    "title": " ".join(str(row.get("title") or "").split())[:120] or link,
+                    "url": link,
+                    "snippet": " ".join(str(row.get("body") or row.get("snippet") or "").split())[:220],
+                    "source": "Web",
+                }
+            )
+        return results
+
+    async def _bing_rss(self, query: str, limit: int) -> list[dict[str, str]]:
+        url = f"https://www.bing.com/search?format=rss&q={quote_plus(query)}&count={min(limit, 10)}"
+        _, _, _, body = await self.fetcher.fetch_bytes(url, max_bytes=1_000_000)
+        root = ET.fromstring(body)
+        results: list[dict[str, str]] = []
+        for item in root.iter("item"):
+            title = " ".join((item.findtext("title") or "").split())[:120]
+            link = (item.findtext("link") or "").strip()
+            description = " ".join(re.sub(r"<[^>]+>", " ", item.findtext("description") or "").split())[:220]
+            if not (link.startswith("https://") or link.startswith("http://")):
+                continue
+            results.append({"title": title or link, "url": link, "snippet": description, "source": "Bing"})
+            if len(results) >= limit:
+                break
+        return results
