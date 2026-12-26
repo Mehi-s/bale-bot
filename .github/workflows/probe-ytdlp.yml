@@ -25,64 +25,65 @@ jobs:
         shell: bash
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
 
-      - name: Probe fallbacks
+      - name: Probe channel fallbacks
         shell: bash
         env:
           PYTHONIOENCODING: utf-8
         run: |
           python - <<'PY'
-          import asyncio, time
+          import asyncio, json, re, time
+          from collections import Counter
           from bale_bot.cache import TTLCache
           from bale_bot.config import Config
-          from bale_bot.services.youtube import YoutubeService
-
-          def config():
-              return Config(bot_token="probe", owners=frozenset(), state_key="x")
+          from bale_bot.services.youtube import YoutubeService, _extract_json_object
 
           async def main():
-              service = YoutubeService(config(), TTLCache())
-              t = time.time()
-              try:
-                  results = await service._html_search_videos("kouman", 8)
-                  print("html-search", None if results is None else len(results), round(time.time() - t, 1))
-                  if results:
-                      r = results[0]
-                      print("  first", r["id"], r["title"][:30], r["channel"][:20], r["duration"], r["views"])
-              except Exception as e:
-                  print("html-search", "ERR", type(e).__name__, str(e)[:90])
-              t = time.time()
-              try:
-                  results = await service._piped_search("kouman", 8)
-                  print("piped-search", None if results is None else len(results), round(time.time() - t, 1))
-                  if results:
-                      r = results[0]
-                      print("  first", r["id"], r["title"][:30], r["channel"][:20], r["duration"], r["views"])
-              except Exception as e:
-                  print("piped-search", "ERR", type(e).__name__, str(e)[:90])
-              t = time.time()
-              try:
-                  raw = await service._piped_video("dQw4w9WgXcQ")
-                  print("piped-video", bool(raw), round(time.time() - t, 1))
-                  if raw:
-                      payload = service._piped_to_invidious("dQw4w9WgXcQ", raw)
-                      info = service._invidious_info("dQw4w9WgXcQ", payload, allowed_qualities=[240, 360, 480, 720], max_duration=600)
-                      print("  info", info["title"][:30], info["channel"][:20], info["duration"], [(o["height"], o["estimate_bytes"]) for o in info["video_options"]], info["audio_option"])
-              except Exception as e:
-                  print("piped-video", "ERR", type(e).__name__, str(e)[:90])
-              t = time.time()
-              try:
-                  data = await service._html_channel_recent("https://www.youtube.com/@Kouman/videos", 5)
-                  print("html-channel", None if data is None else len(data["videos"]), round(time.time() - t, 1))
+              service = YoutubeService(Config(bot_token="probe", owners=frozenset(), state_key="x"), TTLCache())
+              for url in ["https://www.youtube.com/@Kouman/videos", "https://www.youtube.com/@Kouman/videos?flow=grid&view=0"]:
+                  t = time.time()
+                  html = await service._fetch_html(url, max_bytes=4_000_000)
+                  data = _extract_json_object(html or "", "ytInitialData")
+                  print("page", url.split("@")[1], bool(html), len(html or ""), bool(data), round(time.time()-t, 1))
                   if data:
-                      print("  channel", data["channel"][:30], [v["id"] for v in data["videos"][:2]])
-              except Exception as e:
-                  print("html-channel", "ERR", type(e).__name__, str(e)[:90])
+                      counts = Counter()
+                      vids = []
+                      def walk(node):
+                          if isinstance(node, dict):
+                              for k, v in node.items():
+                                  if isinstance(v, (dict, list)) and ("Renderer" in k or "ViewModel" in k):
+                                      counts[k] += 1
+                                  if k == "videoId" and isinstance(v, str):
+                                      vids.append(v)
+                              for v in node.values(): walk(v)
+                          elif isinstance(node, list):
+                              for v in node: walk(v)
+                      walk(data)
+                      print("  renderers", counts.most_common(12))
+                      print("  vids", len(vids), vids[:5])
+                  if html:
+                      ids = re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', html)
+                      print("  raw-videoIds", len(ids), ids[:5])
               t = time.time()
               try:
-                  info = await service.video_formats("https://www.youtube.com/watch?v=dQw4w9WgXcQ", allowed_qualities=[240, 360, 480, 720], max_duration=600)
-                  print("formats", info["title"][:30], info["duration"], [(o["height"], o["estimate_bytes"]) for o in info["video_options"]], info["audio_option"], round(time.time() - t, 1))
+                  data = await service._https_json("https://api.piped.private.coffee/search?q=Kouman&filter=channels")
+                  items = (data or {}).get("items") or []
+                  print("piped-search-channels", len(items), round(time.time()-t,1))
+                  for it in items[:3]:
+                      print("  item", str(it.get("name"))[:25], it.get("url"), str(it.get("description"))[:40])
+                  if items:
+                      churl = items[0].get("url") or ""
+                      for api_url in [f"https://api.piped.private.coffee{churl}/videos", f"https://api.piped.private.coffee{churl}"]:
+                          t = time.time()
+                          try:
+                              d = await service._https_json(api_url)
+                              print("piped-channel", api_url.replace("https://api.piped.private.coffee", ""), type(d).__name__, list(d.keys())[:15] if isinstance(d, dict) else len(d), round(time.time()-t,1))
+                              if isinstance(d, dict):
+                                  rel = d.get("relatedStreams") or d.get("videos") or []
+                                  print("  streams", len(rel), [(x.get("url"), str(x.get("title"))[:20], x.get("duration"), x.get("views")) for x in rel[:2]])
+                          except Exception as e:
+                              print("piped-channel", api_url.replace("https://api.piped.private.coffee", ""), "ERR", type(e).__name__, str(e)[:80])
               except Exception as e:
-                  print("formats", "ERR", type(e).__name__, str(e)[:90])
+                  print("piped-search-channels", "ERR", type(e).__name__, str(e)[:80])
 
           asyncio.run(main())
           PY
